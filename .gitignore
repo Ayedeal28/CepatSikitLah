@@ -1,0 +1,4 @@
+*.exe
+*.part
+*.state.json
+*.state.json.tmp

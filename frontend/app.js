@@ -1,0 +1,233 @@
+"use strict";
+
+const $ = (s) => document.querySelector(s);
+let settings = null;
+let lastList = [];
+const rows = new Map(); // id -> <li>
+
+async function api(path, body) {
+  const opt = { method: body === undefined ? "GET" : "POST", headers: { "X-CSL": "1" } };
+  if (body instanceof ArrayBuffer) {
+    opt.body = body;
+  } else if (body !== undefined) {
+    opt.headers["Content-Type"] = "application/json";
+    opt.body = JSON.stringify(body);
+  }
+  let res;
+  try {
+    res = await fetch(path, opt);
+  } catch (e) {
+    throw new Error("Can't reach the app: " + e.message);
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || res.statusText);
+  return data;
+}
+
+function size(b) {
+  if (b == null || b < 0) return "?";
+  const u = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let i = 0;
+  while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
+  return (i ? b.toFixed(1) : b) + " " + u[i];
+}
+
+function eta(left, speed) {
+  if (!speed || left <= 0) return "";
+  const s = Math.round(left / speed);
+  if (s < 60) return s + "s left";
+  if (s < 3600) return Math.round(s / 60) + " min left";
+  return (s / 3600).toFixed(1) + " h left";
+}
+
+let noticeTimer;
+function notice(msg, sticky) {
+  const n = $("#notice");
+  n.textContent = msg;
+  n.hidden = !msg;
+  clearTimeout(noticeTimer);
+  if (msg && !sticky) noticeTimer = setTimeout(() => (n.hidden = true), 6000);
+}
+
+async function act(fn) {
+  try {
+    await fn();
+    await refresh();
+  } catch (e) {
+    notice(e.message);
+  }
+}
+
+function metaText(it) {
+  const known = it.size > 0;
+  switch (it.status) {
+    case "done": return size(it.size) + " · done";
+    case "error": return "Error: " + it.error;
+    case "queued": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") + "waiting";
+    case "paused": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") + "paused";
+    default:
+      if (!known) return size(it.done) + " · " + size(it.speed) + "/s";
+      return [size(it.done) + " / " + size(it.size), size(it.speed) + "/s", eta(it.size - it.done, it.speed)]
+        .filter(Boolean).join(" · ");
+  }
+}
+
+function makeRow(id) {
+  const li = $("#row").content.firstElementChild.cloneNode(true);
+  li.querySelector(".toggle").onclick = () => {
+    const it = lastList.find((x) => x.id === id);
+    const running = it && (it.status === "downloading" || it.status === "queued");
+    act(() => api(running ? "/api/pause" : "/api/resume", { id }));
+  };
+  li.querySelector(".open").onclick = () => act(() => api("/api/open", { id }));
+  li.querySelector(".remove").onclick = () => askRemove(id);
+  return li;
+}
+
+function render(items) {
+  lastList = items;
+  const list = $("#list");
+  const seen = new Set();
+  items.forEach((it, i) => {
+    seen.add(it.id);
+    let li = rows.get(it.id);
+    if (!li) { li = makeRow(it.id); rows.set(it.id, li); }
+    if (list.children[i] !== li) list.insertBefore(li, list.children[i] || null);
+    li.dataset.status = it.status;
+    // textContent only: names come from servers and torrents, never trust them as HTML.
+    li.querySelector(".name").textContent = it.name || it.url;
+    li.querySelector(".name").title = it.path || it.url;
+    li.querySelector(".meta").textContent = metaText(it);
+    const pct = it.status === "done" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
+    li.querySelector(".fill").style.width = pct + "%";
+    const running = it.status === "downloading" || it.status === "queued";
+    const t = li.querySelector(".toggle");
+    t.classList.toggle("play", !running);
+    t.title = running ? "Pause" : "Resume";
+    t.querySelector(".sr").textContent = t.title;
+  });
+  for (const [id, li] of rows) {
+    if (!seen.has(id)) { li.remove(); rows.delete(id); }
+  }
+  $("#empty").hidden = items.length > 0;
+
+  const active = items.filter((x) => x.status === "downloading");
+  const speed = active.reduce((s, x) => s + x.speed, 0);
+  $("#totals").textContent = active.length
+    ? `${active.length} downloading · ${size(speed)}/s`
+    : items.length ? `${items.length} in list` : "";
+}
+
+let refreshing = false;
+async function refresh() {
+  if (refreshing) return;
+  refreshing = true;
+  try {
+    const data = await api("/api/list");
+    settings = data.settings;
+    render(data.items || []);
+    if (data.listenError) notice(data.listenError, true);
+  } catch (e) {
+    notice(e.message, true);
+  } finally {
+    refreshing = false;
+  }
+}
+
+async function addLink(link) {
+  link = link.trim();
+  if (!link) return;
+  await act(() => api("/api/add", { url: link }));
+}
+
+async function addTorrentFile(file) {
+  if (file.size > 10 * 1024 * 1024) return notice(".torrent file is too big");
+  await act(async () => api("/api/add-torrent", await file.arrayBuffer()));
+}
+
+// --- add box ---
+$("#add").onsubmit = async (e) => {
+  e.preventDefault();
+  const input = $("#link");
+  const link = input.value;
+  input.value = "";
+  await addLink(link);
+};
+$("#torrent-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (f) await addTorrentFile(f);
+};
+
+// --- drag and drop links or .torrent files ---
+let dragDepth = 0;
+addEventListener("dragenter", (e) => { e.preventDefault(); dragDepth++; document.body.classList.add("dragging"); });
+addEventListener("dragleave", () => { if (--dragDepth <= 0) { dragDepth = 0; document.body.classList.remove("dragging"); } });
+addEventListener("dragover", (e) => e.preventDefault());
+addEventListener("drop", async (e) => {
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove("dragging");
+  for (const f of e.dataTransfer.files) {
+    if (f.name.toLowerCase().endsWith(".torrent")) await addTorrentFile(f);
+  }
+  const text = e.dataTransfer.getData("text/uri-list") || e.dataTransfer.getData("text/plain");
+  if (text) for (const line of text.split(/\r?\n/)) if (line && !line.startsWith("#")) await addLink(line);
+});
+
+// --- remove ---
+function askRemove(id) {
+  const it = lastList.find((x) => x.id === id);
+  if (!it) return;
+  const d = $("#confirm-remove");
+  $("#r-name").textContent = it.path || it.name || it.url;
+  d.querySelector('[value=delete]').hidden = !it.path;
+  d.returnValue = "";
+  d.onclose = () => {
+    if (d.returnValue === "keep" || d.returnValue === "delete") {
+      act(() => api("/api/remove", { id, deleteFiles: d.returnValue === "delete" }));
+    }
+  };
+  d.showModal();
+}
+
+// --- settings ---
+$("#open-settings").onclick = () => {
+  if (!settings) return;
+  $("#s-dir").value = settings.dir;
+  $("#s-conn").value = settings.connections;
+  $("#s-max").value = settings.maxActive;
+  $("#s-error").hidden = true;
+  $("#settings").showModal();
+};
+$("#s-browse").onclick = async () => {
+  try {
+    const r = await api("/api/pick-folder", {});
+    if (r.dir) $("#s-dir").value = r.dir;
+  } catch (e) {
+    showSettingsError(e.message);
+  }
+};
+function showSettingsError(msg) {
+  $("#s-error").textContent = msg;
+  $("#s-error").hidden = false;
+}
+$("#s-save").onclick = async (e) => {
+  e.preventDefault();
+  const form = $("#settings-form");
+  if (!form.reportValidity()) return;
+  try {
+    settings = await api("/api/settings", {
+      dir: $("#s-dir").value.trim(),
+      connections: Number($("#s-conn").value),
+      maxActive: Number($("#s-max").value),
+    });
+    $("#settings").close();
+  } catch (err) {
+    showSettingsError(err.message);
+  }
+};
+
+refresh();
+setInterval(refresh, 1000);
+$("#link").focus();
