@@ -40,6 +40,7 @@
   <button id="power-cancel" class="primary">Cancel</button>
 </div>
 
+
 <main>
   <ul id="list" aria-label="Downloads"></ul>
   <div id="empty" hidden>
@@ -47,6 +48,41 @@
     <p>Paste a link or magnet above, drop a link or .torrent file here, or click a download in your browser with the extension installed.</p>
   </div>
 </main>
+
+<section id="stats" aria-label="Speed and usage">
+  <div class="tiles">
+    <div class="tile hero"><span class="label">Download speed</span><span class="value" id="st-now">0 B/s</span></div>
+    <div class="tile"><span class="label">Time left (all)</span><span class="value" id="st-eta">–</span></div>
+    <div class="tile"><span class="label">Active</span><span class="value" id="st-active">0</span></div>
+    <div class="tile"><span class="label">Peak</span><span class="value" id="st-peak">0 B/s</span></div>
+    <div class="tile"><span class="label">Average</span><span class="value" id="st-avg">0 B/s</span></div>
+    <div class="tile"><span class="label">This session</span><span class="value" id="st-total">0 B</span></div>
+    <div class="tile"><span class="label">Disk free</span><span class="value" id="st-disk">–</span></div>
+    <div class="tile wide"><span class="label">Torrent sharing</span><span class="value" id="st-torrent">–</span></div>
+  </div>
+
+  <div class="chart main-chart" data-chart="app">
+    <div class="chart-head">
+      <span class="chart-title">Downloads: CepatSikitLah speed, last 2 minutes</span>
+      <button class="linkish table-toggle" aria-pressed="false">Table</button>
+    </div>
+    <div class="plot"><svg role="img" aria-label="CepatSikitLah download speed over the last 2 minutes"></svg><div class="tip" hidden></div></div>
+    <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th></tr></thead><tbody></tbody></table></div>
+  </div>
+
+  <div class="chart" data-chart="net" id="net-chart">
+    <div class="chart-head">
+      <span class="chart-title">Internet: whole PC</span>
+      <span class="legend">
+        <span class="key"><i class="sw down"></i>Download <b id="net-down">0 B/s</b></span>
+        <span class="key"><i class="sw up"></i>Upload <b id="net-up">0 B/s</b></span>
+      </span>
+      <button class="linkish table-toggle" aria-pressed="false">Table</button>
+    </div>
+    <div class="plot"><svg role="img" aria-label="Whole PC internet download and upload speed over the last 2 minutes"></svg><div class="tip" hidden></div></div>
+    <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th><th>Upload</th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
 
 <footer>
   <span id="totals"></span>

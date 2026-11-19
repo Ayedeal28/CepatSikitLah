@@ -612,6 +612,23 @@ func (m *Manager) insideDownloads(p string) bool {
 	return false
 }
 
+// TorrentStats sums the running torrents: bytes uploaded to other people so far, and how
+// many peers they're connected to. Both are 0 when no torrent has run.
+func (m *Manager) TorrentStats() (uploaded int64, peers int) {
+	m.mu.Lock()
+	tc := m.tc
+	m.mu.Unlock()
+	if tc == nil {
+		return 0, 0
+	}
+	for _, t := range tc.Torrents() {
+		s := t.Stats()
+		uploaded += s.BytesWrittenData.Int64()
+		peers += s.ActivePeers
+	}
+	return uploaded, peers
+}
+
 // FinishedPath returns a finished download's file (or folder), for "open file".
 func (m *Manager) FinishedPath(id string) (string, error) {
 	m.mu.Lock()

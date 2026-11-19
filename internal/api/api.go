@@ -13,7 +13,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Ayedeal28/CepatSikitLah/internal/engine"
 	"github.com/Ayedeal28/CepatSikitLah/internal/manager"
+	"github.com/Ayedeal28/CepatSikitLah/internal/sysstat"
 )
 
 // Addr is where the browser extension finds the app. Loopback only: never reachable from the network.
@@ -42,6 +44,20 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			power["seconds"] = int(time.Until(at).Seconds())
 		}
 		out["power"] = power
+		reply(w, out)
+	})
+
+	// Numbers for the window's graphs. Counters are totals since start; the window turns
+	// two readings into speeds. Window-only, like everything except ping and add.
+	mux.HandleFunc("GET /api/stats", func(w http.ResponseWriter, r *http.Request) {
+		out := map[string]any{}
+		if rx, tx, err := sysstat.NetBytes(); err == nil {
+			out["netRx"], out["netTx"] = rx, tx
+		}
+		if free, err := engine.FreeSpace(m.Settings().Dir); err == nil {
+			out["diskFree"] = free
+		}
+		out["torrentUp"], out["peers"] = m.TorrentStats()
 		reply(w, out)
 	})
 

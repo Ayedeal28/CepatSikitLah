@@ -30,7 +30,7 @@ function size(b) {
   const u = ["B", "KiB", "MiB", "GiB", "TiB"];
   let i = 0;
   while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
-  return (i ? b.toFixed(1) : b) + " " + u[i];
+  return (i ? b.toFixed(1) : Math.round(b)) + " " + u[i];
 }
 
 function eta(left, speed) {
@@ -93,6 +93,7 @@ function makeRow(id) {
 
 function render(items) {
   lastList = items;
+  recordStats(items);
   const list = $("#list");
   const seen = new Set();
   items.forEach((it, i) => {
@@ -396,6 +397,166 @@ function openRelink(id) {
   };
   $("#relink").showModal();
 }
+
+// --- graphs and stats (bottom panel) ---
+// One sample per refresh (about 1/s), kept for WINDOW_MS. App numbers come from /api/list,
+// which the window polls anyway; whole-PC network and disk numbers from /api/stats.
+const WINDOW_MS = 120_000;
+const samples = []; // {t, app, down, up}: ms, bytes/s
+const prevDone = new Map(); // id -> bytes done last time, to count this session's bytes
+const stats = { peak: 0, sessionBytes: 0, speedSum: 0, speedCount: 0, last: null };
+
+// Each chart: which sample fields it draws, and their CSS class (color).
+const charts = {
+  app: { series: [{ key: "app", cls: "app", area: true, name: "Download" }] },
+  net: { series: [{ key: "down", cls: "down", name: "Download" }, { key: "up", cls: "up", name: "Upload" }] },
+};
+for (const [id, c] of Object.entries(charts)) {
+  c.el = document.querySelector(`[data-chart="${id}"]`);
+  c.svg = c.el.querySelector("svg");
+  c.tip = c.el.querySelector(".tip");
+  c.plot = c.el.querySelector(".plot");
+  c.hoverX = null;
+  c.plot.addEventListener("mousemove", (e) => { c.hoverX = e.clientX - c.svg.getBoundingClientRect().left; hover(c); });
+  c.plot.addEventListener("mouseleave", () => {
+    c.hoverX = null;
+    c.tip.hidden = true;
+    c.svg.querySelector(".hover")?.replaceChildren();
+  });
+  const toggle = c.el.querySelector(".table-toggle");
+  toggle.onclick = () => {
+    const wrap = c.el.querySelector(".table-wrap");
+    const showTable = wrap.hidden;
+    wrap.hidden = !showTable;
+    c.plot.hidden = showTable;
+    toggle.textContent = showTable ? "Graph" : "Table";
+    toggle.setAttribute("aria-pressed", String(showTable));
+    if (showTable) fillTable(c); else draw(c);
+  };
+}
+
+function rate(now, before, key, dt) {
+  if (!before || !dt || before[key] === undefined || now[key] === undefined) return 0;
+  return Math.max(0, (now[key] - before[key]) / dt); // counters can reset (adapter restart): never negative
+}
+
+async function recordStats(items) {
+  const t = Date.now();
+  let app = 0, active = 0, left = 0;
+  for (const it of items) {
+    if (it.status === "downloading") { app += it.speed || 0; active++; }
+    if ((it.status === "downloading" || it.status === "queued") && it.size > 0) left += Math.max(0, it.size - it.done);
+    const before = prevDone.get(it.id);
+    // Count only growth seen while the window is open, not what was there before.
+    if (before !== undefined && it.done > before) stats.sessionBytes += it.done - before;
+    prevDone.set(it.id, it.done);
+  }
+
+  let sys = {};
+  try { sys = await api("/api/stats"); } catch { /* the graphs keep the app numbers */ }
+  const reading = { t, rx: sys.netRx, tx: sys.netTx, tup: sys.torrentUp };
+  const dt = stats.last ? (t - stats.last.t) / 1000 : 0;
+  const down = rate(reading, stats.last, "rx", dt), up = rate(reading, stats.last, "tx", dt);
+  const torrentUp = rate(reading, stats.last, "tup", dt);
+  stats.last = reading;
+
+  samples.push({ t, app, down, up });
+  while (samples.length && samples[0].t < t - WINDOW_MS) samples.shift();
+  stats.peak = Math.max(stats.peak, app);
+  if (active) { stats.speedSum += app; stats.speedCount++; }
+
+  $("#st-now").textContent = size(app) + "/s";
+  $("#st-peak").textContent = size(stats.peak) + "/s";
+  $("#st-avg").textContent = size(stats.speedCount ? Math.round(stats.speedSum / stats.speedCount) : 0) + "/s";
+  $("#st-total").textContent = size(stats.sessionBytes);
+  const queued = items.filter((x) => x.status === "queued").length;
+  $("#st-active").textContent = active + (queued ? ` (+${queued} waiting)` : "");
+  $("#st-eta").textContent = app > 0 && left > 0 ? eta(left, app).replace(" left", "") : "–";
+  $("#st-disk").textContent = sys.diskFree !== undefined ? size(sys.diskFree) : "–";
+  $("#st-torrent").textContent = sys.peers || torrentUp > 0
+    ? `↑ ${size(torrentUp)}/s · ${sys.peers || 0} peers` : "no torrents running";
+  $("#net-chart").hidden = sys.netRx === undefined; // not available on this system
+  $("#net-down").textContent = size(down) + "/s";
+  $("#net-up").textContent = size(up) + "/s";
+
+  for (const c of Object.values(charts)) {
+    if (c.el.hidden) continue;
+    if (c.el.querySelector(".table-wrap").hidden) draw(c); else fillTable(c);
+  }
+}
+
+// niceMax rounds up to 1, 2 or 5 of a byte unit, so grid labels read like "2.0 MiB".
+function niceMax(v) {
+  v = Math.max(v, 64 * 1024);
+  let unit = 1;
+  while (v / unit >= 1024) unit *= 1024;
+  const step = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000].find((s) => s >= v / unit);
+  return step * unit;
+}
+
+function draw(c) {
+  const w = c.svg.clientWidth, h = c.svg.clientHeight;
+  if (!w || !h) return;
+  const x0 = 58, x1 = w - 2, y0 = 6, y1 = h - 17;
+  const now = Date.now();
+  const top = niceMax(Math.max(0, ...samples.flatMap((s) => c.series.map((se) => s[se.key]))));
+  const X = (t) => x0 + (1 - (now - t) / WINDOW_MS) * (x1 - x0);
+  const Y = (v) => y1 - (v / top) * (y1 - y0);
+  c.geom = { X, Y, y0, y1 };
+
+  let out = "";
+  for (const f of [0, 0.5, 1]) {
+    const y = Y(top * f).toFixed(1);
+    out += `<line class="grid" x1="${x0}" x2="${x1}" y1="${y}" y2="${y}"/>`;
+    out += `<text class="axis" x="${x0 - 6}" y="${y}" dy="4" text-anchor="end">${size(top * f)}/s</text>`;
+  }
+  out += `<text class="axis" x="${x0}" y="${h - 2}">2 min ago</text>`;
+  out += `<text class="axis" x="${(x0 + x1) / 2}" y="${h - 2}" text-anchor="middle">1 min</text>`;
+  out += `<text class="axis" x="${x1}" y="${h - 2}" text-anchor="end">now</text>`;
+  if (samples.length > 1) {
+    for (const se of c.series) {
+      const pts = samples.map((s) => `${X(s.t).toFixed(1)},${Y(s[se.key]).toFixed(1)}`);
+      if (se.area) {
+        out += `<path class="area ${se.cls}" d="M${X(samples[0].t).toFixed(1)},${y1} L${pts.join(" L")} L${X(samples.at(-1).t).toFixed(1)},${y1} Z"/>`;
+      }
+      out += `<path class="line ${se.cls}" d="M${pts.join(" L")}"/>`;
+    }
+  }
+  out += `<g class="hover"></g>`;
+  c.svg.innerHTML = out; // only numbers and our own labels, never names from servers
+  if (c.hoverX !== null) hover(c);
+}
+
+// Hover: crosshair, a dot per line, and a tooltip with every value at that second.
+function hover(c) {
+  if (!c.geom || !samples.length) return;
+  let best = samples[0];
+  for (const s of samples) if (Math.abs(c.geom.X(s.t) - c.hoverX) < Math.abs(c.geom.X(best.t) - c.hoverX)) best = s;
+  const x = c.geom.X(best.t);
+  let marks = `<line class="cross" x1="${x}" x2="${x}" y1="${c.geom.y0}" y2="${c.geom.y1}"/>`;
+  for (const se of c.series) marks += `<circle class="dot ${se.cls}" cx="${x}" cy="${c.geom.Y(best[se.key])}" r="4"/>`;
+  c.svg.querySelector(".hover").innerHTML = marks;
+  const values = c.series.map((se) => (c.series.length > 1 ? se.name + " " : "") + size(best[se.key]) + "/s");
+  c.tip.textContent = `${new Date(best.t).toLocaleTimeString()} · ${values.join(" · ")}`;
+  c.tip.hidden = false;
+  const half = c.tip.offsetWidth / 2;
+  c.tip.style.left = Math.min(Math.max(x, half), c.plot.clientWidth - half) + "px";
+}
+
+// Table view: the same numbers as text, for screen readers or anyone who prefers it.
+function fillTable(c) {
+  const body = c.el.querySelector("tbody");
+  body.replaceChildren(...[...samples].reverse().map((s) => {
+    const tr = document.createElement("tr");
+    for (const text of [new Date(s.t).toLocaleTimeString(), ...c.series.map((se) => size(s[se.key]) + "/s")]) {
+      const td = document.createElement("td");
+      td.textContent = text;
+      tr.append(td);
+    }
+    return tr;
+  }));
+}
+addEventListener("resize", () => Object.values(charts).forEach(draw));
 
 refresh();
 setInterval(refresh, 1000);

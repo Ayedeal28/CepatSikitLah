@@ -47,7 +47,7 @@ func TestGuard(t *testing.T) {
 	}
 
 	// Even a trusted-looking extension can only ping and add over the port.
-	for _, route := range []string{"GET /api/list", "POST /api/settings", "POST /api/open-file",
+	for _, route := range []string{"GET /api/list", "GET /api/stats", "POST /api/settings", "POST /api/open-file",
 		"POST /api/remove", "POST /api/after", "POST /api/refresh", "GET /api/ping/../list"} {
 		method, path, _ := strings.Cut(route, " ")
 		req := httptest.NewRequest(method, "http://"+Addr+path, strings.NewReader(`{}`))
