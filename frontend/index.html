@@ -35,6 +35,10 @@
   <button id="update-get" class="primary">Get it</button>
 </div>
 <div id="sched" class="banner muted" hidden></div>
+<div id="power" class="banner warn" hidden>
+  <span id="power-text"></span>
+  <button id="power-cancel" class="primary">Cancel</button>
+</div>
 
 <main>
   <ul id="list" aria-label="Downloads"></ul>
@@ -44,7 +48,16 @@
   </div>
 </main>
 
-<footer id="totals"></footer>
+<footer>
+  <span id="totals"></span>
+  <label class="after">When all done:
+    <select id="after" aria-label="When all downloads finish">
+      <option value="">do nothing</option>
+      <option value="sleep">sleep</option>
+      <option value="shutdown">shut down</option>
+    </select>
+  </label>
+</footer>
 
 <template id="row">
   <li>
@@ -54,6 +67,8 @@
       <div class="meta"></div>
     </div>
     <div class="actions">
+      <button class="icon-btn openfile" title="Open file" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M10 14 21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg><span class="sr">Open file</span></button>
+      <button class="icon-btn relink" title="New link (if the old one expired)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span class="sr">New link</span></button>
       <button class="icon-btn files" title="Choose files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="sr">Choose files</span></button>
       <button class="icon-btn toggle"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-pause" d="M9 5v14M15 5v14"/><path class="i-play" d="M8 5l11 7-11 7z"/></svg><span class="sr"></span></button>
       <button class="icon-btn open" title="Show in folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="sr">Show in folder</span></button>
@@ -83,6 +98,22 @@
     <span class="row times">
       <input id="s-from" type="time" aria-label="Start time"> <span>and</span> <input id="s-to" type="time" aria-label="End time">
     </span>
+    <fieldset class="days" id="s-days" aria-label="Schedule days">
+      <label><input type="checkbox" value="1"> Mon</label>
+      <label><input type="checkbox" value="2"> Tue</label>
+      <label><input type="checkbox" value="3"> Wed</label>
+      <label><input type="checkbox" value="4"> Thu</label>
+      <label><input type="checkbox" value="5"> Fri</label>
+      <label><input type="checkbox" value="6"> Sat</label>
+      <label><input type="checkbox" value="0"> Sun</label>
+    </fieldset>
+    <label class="check"><input id="s-cat" type="checkbox"> Sort into folders by type</label>
+    <small class="under">Video, Music, Documents, Programs, Compressed and Images inside the download folder.</small>
+    <label class="check"><input id="s-auto" type="checkbox"> Start with Windows (in the tray)</label>
+    <label>Proxy
+      <input id="s-proxy" type="text" placeholder="Empty = use the Windows proxy" spellcheck="false">
+      <small>Or <code>none</code>, or like <code>http://host:8080</code> or <code>socks5://host:1080</code>. Torrents don't use it.</small>
+    </label>
     <p class="error" id="s-error" hidden></p>
     <div class="buttons">
       <button value="cancel" formnovalidate>Cancel</button>
@@ -112,6 +143,21 @@
     <div class="buttons">
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="save" class="primary" id="f-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="relink">
+  <form method="dialog" id="relink-form">
+    <h2>New link for this download</h2>
+    <p class="hint">If the old link expired, paste a fresh one for the same file. It continues where it stopped.</p>
+    <label>New link
+      <input id="rl-url" type="text" required spellcheck="false" autocomplete="off">
+    </label>
+    <p class="error" id="rl-error" hidden></p>
+    <div class="buttons">
+      <button value="cancel" formnovalidate>Cancel</button>
+      <button value="save" class="primary" id="rl-save">Continue</button>
     </div>
   </form>
 </dialog>

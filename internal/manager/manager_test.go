@@ -8,10 +8,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/anacrolix/torrent/bencode"
+	"github.com/anacrolix/torrent/metainfo"
 )
 
 func newTestManager(t *testing.T) (*Manager, string) {
@@ -86,6 +91,24 @@ func TestDownloadsAndNeverOverwrites(t *testing.T) {
 	}
 }
 
+func TestMarkOfTheWeb(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows only")
+	}
+	m, _ := newTestManager(t)
+	srv := fileServer([]byte("MZ fake program"))
+	defer srv.Close()
+	it, _ := m.Add(srv.URL+"/setup.exe", nil)
+	got := waitFor(t, m, it.ID, Done)
+	zone, err := os.ReadFile(got.Path + ":Zone.Identifier")
+	if err != nil {
+		t.Fatalf("no Mark of the Web: %v", err)
+	}
+	if !strings.Contains(string(zone), "ZoneId=3") || !strings.Contains(string(zone), "HostUrl="+srv.URL) {
+		t.Fatalf("zone = %q", zone)
+	}
+}
+
 func TestRejectsBadLinks(t *testing.T) {
 	m, _ := newTestManager(t)
 	for _, link := range []string{"file:///C:/Windows/win.ini", "javascript:alert(1)", "ftp://x/y", "http://", "magnet:?xt=bogus"} {
@@ -138,14 +161,22 @@ func TestPauseResumeAndRestart(t *testing.T) {
 
 func TestFriendlyErrors(t *testing.T) {
 	m, _ := newTestManager(t)
-	it, err := m.Add("https://no-such-host.invalid/file.iso", nil)
-	if err != nil {
+	if _, err := m.Add("https://no-such-host.invalid/file.iso", nil); err != nil {
 		t.Fatal(err)
 	}
-	got := waitFor(t, m, it.ID, Failed)
-	if got.Error != "Can't find the server no-such-host.invalid. Check the link and your internet." {
-		t.Fatalf("error = %q", got.Error)
+	// Offline looks like "can't find the server", so it waits for an automatic retry.
+	want := "Can't find the server no-such-host.invalid. Check the link and your internet. Retrying automatically (1 of 5)..."
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if l := m.List(); len(l) == 1 && l[0].Error != "" {
+			if l[0].Error != want || l[0].Status != Queued {
+				t.Fatalf("got %s %q", l[0].Status, l[0].Error)
+			}
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
+	t.Fatal("no error shown")
 }
 
 func TestScheduleWindow(t *testing.T) {
@@ -255,6 +286,92 @@ func TestDiskFullMessage(t *testing.T) {
 		}
 	}
 }
+
+// Hammering pause/resume (a double click) must never start two runs of one download.
+func TestQuickPauseResume(t *testing.T) {
+	m, _ := newTestManager(t)
+	data := bytes.Repeat([]byte("q"), 2<<20)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(5 * time.Millisecond)
+		http.ServeContent(w, r, "f.bin", time.Time{}, bytes.NewReader(data))
+	}))
+	defer srv.Close()
+	it, err := m.Add(srv.URL+"/q.bin", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 40 {
+		m.Pause(it.ID)
+		m.Resume(it.ID)
+	}
+	got := waitFor(t, m, it.ID, Done)
+	if b, _ := os.ReadFile(got.Path); !bytes.Equal(b, data) {
+		t.Fatal("content wrong after rapid pause/resume")
+	}
+}
+
+func TestAutoRetry(t *testing.T) {
+	old := retryDelay
+	retryDelay = func(int) time.Duration { return 20 * time.Millisecond }
+	defer func() { retryDelay = old }()
+	m, _ := newTestManager(t)
+	var calls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if atomicAdd(&calls) <= 2 {
+			http.Error(w, "busy", http.StatusServiceUnavailable) // first two tries: server busy
+			return
+		}
+		http.ServeContent(w, r, "f.bin", time.Time{}, bytes.NewReader([]byte("finally")))
+	}))
+	defer srv.Close()
+	it, _ := m.Add(srv.URL+"/r.txt", nil)
+	got := waitFor(t, m, it.ID, Done)
+	if b, _ := os.ReadFile(got.Path); string(b) != "finally" {
+		t.Fatal("not downloaded after retries")
+	}
+}
+
+func TestNoRetryForPermanentErrors(t *testing.T) {
+	m, _ := newTestManager(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	it, _ := m.Add(srv.URL+"/gone.zip", nil)
+	got := waitFor(t, m, it.ID, Failed)
+	if !strings.Contains(got.Error, "isn't on the server anymore") {
+		t.Fatalf("error = %q", got.Error)
+	}
+}
+
+func TestDuplicateTorrent(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.mu.Lock()
+	m.closed = true // list only; don't start the torrent client
+	m.mu.Unlock()
+	f := filepath.Join(t.TempDir(), "x.bin")
+	os.WriteFile(f, bytes.Repeat([]byte("t"), 50_000), 0o644)
+	info := metainfo.Info{PieceLength: 16 << 10}
+	if err := info.BuildFromFilePath(f); err != nil {
+		t.Fatal(err)
+	}
+	mi := metainfo.MetaInfo{}
+	mi.InfoBytes, _ = bencode.Marshal(info)
+	var buf bytes.Buffer
+	mi.Write(&buf)
+
+	if _, err := m.AddTorrentFile(buf.Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.AddTorrentFile(buf.Bytes()); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("same .torrent twice: got %v", err)
+	}
+	if _, err := m.Add("magnet:?xt=urn:btih:"+mi.HashInfoBytes().HexString(), nil); !errors.Is(err, ErrDuplicate) {
+		t.Errorf("magnet for the same torrent: got %v", err)
+	}
+}
+
+func atomicAdd(p *int32) int32 { return atomic.AddInt32(p, 1) }
 
 func TestBadSettingsRejected(t *testing.T) {
 	m, _ := newTestManager(t)

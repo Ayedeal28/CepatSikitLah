@@ -31,7 +31,7 @@ func TestGuard(t *testing.T) {
 		{"missing header", Addr, "chrome-extension://abc", false, 403},
 	}
 	for _, c := range cases {
-		req := httptest.NewRequest("GET", "http://"+c.host+"/api/list", nil)
+		req := httptest.NewRequest("GET", "http://"+c.host+"/api/ping", nil)
 		req.Host = c.host
 		if c.origin != "" {
 			req.Header.Set("Origin", c.origin)
@@ -43,6 +43,21 @@ func TestGuard(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		if rec.Code != c.want {
 			t.Errorf("%s: got %d, want %d", c.name, rec.Code, c.want)
+		}
+	}
+
+	// Even a trusted-looking extension can only ping and add over the port.
+	for _, route := range []string{"GET /api/list", "POST /api/settings", "POST /api/open-file",
+		"POST /api/remove", "POST /api/after", "POST /api/refresh", "GET /api/ping/../list"} {
+		method, path, _ := strings.Cut(route, " ")
+		req := httptest.NewRequest(method, "http://"+Addr+path, strings.NewReader(`{}`))
+		req.Host = Addr
+		req.Header.Set("Origin", "chrome-extension://abc")
+		req.Header.Set("X-CSL", "1")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("%s over the port: got %d, want 403", route, rec.Code)
 		}
 	}
 }

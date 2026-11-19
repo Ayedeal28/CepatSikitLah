@@ -16,7 +16,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -62,12 +64,21 @@ type Item struct {
 	// Torrents only: the files inside, and indexes of the ones the user unticked.
 	Files []TorrentFile `json:"files,omitempty"`
 	Skip  []int         `json:"skip,omitempty"`
+	Hash  string        `json:"hash,omitempty"` // torrent info hash, to spot the same torrent added twice
 
 	header   http.Header // Cookie/Referer from the browser: kept in memory only, never written to disk
 	cancel   context.CancelFunc
 	done     chan struct{} // closed when the running download has fully stopped
+	running  bool          // a run goroutine exists; a new one must not start until it ends
 	filesVer int           // bumped when Skip changes, so a running torrent re-applies it
+	retries  int           // automatic retries used since the last success or manual resume
+	retryAt  time.Time     // don't restart before this (automatic retry backoff)
 }
+
+// maxRetries automatic retries happen after a network problem, waiting longer each time.
+const maxRetries = 5
+
+var retryDelay = func(n int) time.Duration { return 15 * time.Second << (n - 1) } // 15s, 30s, 1m, 2m, 4m
 
 type TorrentFile struct {
 	Path string `json:"path"`
@@ -83,6 +94,9 @@ type Settings struct {
 	Schedule     bool   `json:"schedule"`     // only download between From and To
 	From         string `json:"from"`         // "HH:MM", local time
 	To           string `json:"to"`
+	Days         []int  `json:"days"`       // schedule weekdays, 0 = Sunday; empty = every day
+	Categories   bool   `json:"categories"` // sort into Video, Music, ... subfolders
+	Proxy        string `json:"proxy"`      // "" = system proxy, "none", or a proxy URL
 }
 
 func (s *Settings) validate() error {
@@ -105,6 +119,16 @@ func (s *Settings) validate() error {
 			return errors.New("schedule start and end can't be the same time")
 		}
 	}
+	seen := map[int]bool{}
+	for _, d := range s.Days {
+		if d < 0 || d > 6 || seen[d] {
+			return errors.New("bad schedule day")
+		}
+		seen[d] = true
+	}
+	if _, err := engine.ProxyFunc(s.Proxy); err != nil {
+		return err
+	}
 	if !filepath.IsAbs(s.Dir) {
 		return errors.New("download folder must be a full path")
 	}
@@ -120,10 +144,48 @@ func (s *Settings) inWindow(now time.Time) bool {
 	to, _ := time.Parse("15:04", s.To)
 	cur := now.Hour()*60 + now.Minute()
 	f, t := from.Hour()*60+from.Minute(), to.Hour()*60+to.Minute()
+	day := now.Weekday()
+	var in bool
 	if f < t {
-		return cur >= f && cur < t
+		in = cur >= f && cur < t
+	} else {
+		in = cur >= f || cur < t
+		if cur < t {
+			day = (day + 6) % 7 // 02:00 in a 23:00-07:00 window belongs to the night that started yesterday
+		}
 	}
-	return cur >= f || cur < t
+	return in && s.onDay(day)
+}
+
+func (s *Settings) onDay(d time.Weekday) bool {
+	if len(s.Days) == 0 {
+		return true
+	}
+	for _, x := range s.Days {
+		if time.Weekday(x) == d {
+			return true
+		}
+	}
+	return false
+}
+
+// category is the subfolder a file goes to when sorting by type is on ("" = main folder).
+func category(name string) string {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv", ".m4v", ".mpg", ".mpeg", ".3gp", ".ts":
+		return "Video"
+	case ".mp3", ".flac", ".wav", ".aac", ".m4a", ".ogg", ".opus", ".wma":
+		return "Music"
+	case ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".txt", ".rtf", ".odt", ".ods", ".epub", ".csv":
+		return "Documents"
+	case ".exe", ".msi", ".msix", ".appx", ".apk", ".dmg", ".pkg", ".deb", ".rpm", ".appimage":
+		return "Programs"
+	case ".zip", ".rar", ".7z", ".tar", ".gz", ".tgz", ".xz", ".bz2", ".zst", ".iso", ".img":
+		return "Compressed"
+	case ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg", ".heic", ".tif", ".tiff":
+		return "Images"
+	}
+	return ""
 }
 
 // limiterBurst is big enough for one engine read and for the torrent client's requests.
@@ -151,7 +213,18 @@ type Manager struct {
 	closed   bool
 	stop     chan struct{} // ends the schedule watcher
 	now      func() time.Time
+
+	afterAll string    // "", "sleep" or "shutdown": what to do once everything has finished
+	powerAt  time.Time // when the countdown for afterAll ends; zero = no countdown
+
+	// OnFinished is called (in its own goroutine) when a download finishes or fails for good.
+	OnFinished func(Item)
+	// OnPower carries out "sleep" or "shutdown". Nil disables the feature.
+	OnPower func(action string) error
 }
+
+// powerDelay is the countdown before sleep/shutdown, so the user can cancel.
+var powerDelay = 60 * time.Second
 
 // New loads the list and settings from dataDir and resumes unfinished downloads.
 func New(dataDir string) (*Manager, error) {
@@ -161,7 +234,6 @@ func New(dataDir string) (*Manager, error) {
 	home, _ := os.UserHomeDir()
 	m := &Manager{
 		dataDir:  dataDir,
-		client:   engine.NewClient(),
 		settings: Settings{Dir: filepath.Join(home, "Downloads"), Connections: 8, MaxActive: 3, From: "01:00", To: "07:00"},
 		limiter:  rate.NewLimiter(rate.Inf, limiterBurst),
 		stop:     make(chan struct{}),
@@ -173,6 +245,13 @@ func New(dataDir string) (*Manager, error) {
 	if err := readJSON(filepath.Join(dataDir, "downloads.json"), &m.items); err != nil {
 		return nil, err
 	}
+	client, err := engine.NewClient(m.settings.Proxy)
+	if err != nil {
+		log.Printf("proxy setting %q is invalid (%v); using the system proxy", m.settings.Proxy, err)
+		m.settings.Proxy = ""
+		client, _ = engine.NewClient("")
+	}
+	m.client = client
 	for _, it := range m.items {
 		if it.Status == Running {
 			it.Status = Queued // was running when the app closed: pick it up again
@@ -284,11 +363,19 @@ func (m *Manager) Settings() Settings {
 
 func (m *Manager) SetSettings(s Settings) error {
 	s.Dir = filepath.Clean(s.Dir)
+	s.Proxy = strings.TrimSpace(s.Proxy)
 	if err := s.validate(); err != nil {
+		return err
+	}
+	client, err := engine.NewClient(s.Proxy)
+	if err != nil {
 		return err
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if s.Proxy != m.settings.Proxy {
+		m.client = client // new downloads use it; running ones finish on the old one
+	}
 	m.settings = s
 	m.applyLimitLocked()
 	m.checkScheduleLocked()
@@ -307,10 +394,11 @@ func (m *Manager) Add(link string, header http.Header) (Item, error) {
 	it := &Item{ID: newID(), URL: link, Status: Queued, Added: time.Now(), Size: -1, header: header}
 	switch {
 	case strings.HasPrefix(link, "magnet:"):
-		if _, err := metainfo.ParseMagnetUri(link); err != nil {
+		mag, err := metainfo.ParseMagnetUri(link)
+		if err != nil {
 			return Item{}, fmt.Errorf("bad magnet link: %w", err)
 		}
-		it.Kind, it.Name = KindTorrent, "magnet link (getting info...)"
+		it.Kind, it.Name, it.Hash = KindTorrent, "magnet link (getting info...)", mag.InfoHash.HexString()
 	default:
 		u, err := url.Parse(link)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -325,7 +413,7 @@ func (m *Manager) Add(link string, header http.Header) (Item, error) {
 			return m.AddTorrentFile(data)
 		}
 	}
-	return m.insert(it), nil
+	return m.insert(it)
 }
 
 // AddTorrentFile queues the contents of a .torrent file.
@@ -339,8 +427,8 @@ func (m *Manager) AddTorrentFile(data []byte) (Item, error) {
 		return Item{}, fmt.Errorf("not a valid .torrent file: %w", err)
 	}
 	it := &Item{ID: newID(), Kind: KindTorrent, Torrent: data, Name: engine.SafeName(info.BestName()),
-		Size: info.TotalLength(), Status: Queued, Added: time.Now()}
-	return m.insert(it), nil
+		Size: info.TotalLength(), Status: Queued, Added: time.Now(), Hash: mi.HashInfoBytes().HexString()}
+	return m.insert(it)
 }
 
 func (m *Manager) fetchTorrentFile(link string, header http.Header) ([]byte, error) {
@@ -354,7 +442,7 @@ func (m *Manager) fetchTorrentFile(link string, header http.Header) ([]byte, err
 		req.Header[k] = v
 	}
 	req.Header.Set("User-Agent", engine.UserAgent)
-	resp, err := m.client.Do(req)
+	resp, err := m.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -375,13 +463,32 @@ func (m *Manager) fetchTorrentFile(link string, header http.Header) ([]byte, err
 // MaxTorrentFile is the largest .torrent file accepted.
 const MaxTorrentFile = 10 << 20
 
-func (m *Manager) insert(it *Item) Item {
+// insert adds it unless the same link or torrent is already active. The check happens under
+// the lock, so two adds at the same moment (e.g. a double click) can't both get in.
+func (m *Manager) insert(it *Item) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.activeLocked(it.URL, it.Hash) {
+		return Item{}, ErrDuplicate
+	}
 	m.items = append(m.items, it)
 	m.saveLocked()
 	m.schedule()
-	return *it
+	return *it, nil
+}
+
+// activeLocked reports whether an unfinished item has this link or torrent hash.
+// Two items for one torrent would share it inside the torrent client and break each other.
+func (m *Manager) activeLocked(link, hash string) bool {
+	for _, x := range m.items {
+		if x.Status == Done {
+			continue
+		}
+		if (link != "" && x.URL == link) || (hash != "" && strings.EqualFold(x.Hash, hash)) {
+			return true
+		}
+	}
+	return false
 }
 
 func newID() string {
@@ -428,6 +535,7 @@ func (m *Manager) Resume(id string) error {
 	}
 	if it.Status == Paused || it.Status == Failed {
 		it.Status, it.Error = Queued, ""
+		it.retries, it.retryAt = 0, time.Time{} // a manual resume starts the retry count over
 		m.saveLocked()
 		m.schedule()
 	}
@@ -486,10 +594,39 @@ func (m *Manager) Remove(id string, deleteFiles bool) error {
 	return nil
 }
 
+// insideDownloads is true when p is inside the download folder, or the folder torrents
+// were started in (they keep it until restart, even if the setting changed).
 func (m *Manager) insideDownloads(p string) bool {
-	dir := m.Settings().Dir
-	rel, err := filepath.Rel(dir, p)
-	return err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel)
+	m.mu.Lock()
+	dirs := []string{m.settings.Dir, m.tcDir}
+	m.mu.Unlock()
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err == nil && rel != "." && !strings.HasPrefix(rel, "..") && !filepath.IsAbs(rel) {
+			return true
+		}
+	}
+	return false
+}
+
+// FinishedPath returns a finished download's file (or folder), for "open file".
+func (m *Manager) FinishedPath(id string) (string, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it := m.find(id)
+	if it == nil {
+		return "", ErrNotFound
+	}
+	if it.Status != Done || it.Path == "" {
+		return "", errors.New("the download hasn't finished yet")
+	}
+	if _, err := os.Stat(it.Path); err != nil {
+		return "", errors.New("the file was moved or deleted")
+	}
+	return it.Path, nil
 }
 
 // Path returns where an item's files are, for "open folder".
@@ -514,21 +651,28 @@ func (m *Manager) schedule() {
 			active++
 		}
 	}
+	now := m.now()
 	for _, it := range m.items {
 		if active >= m.settings.MaxActive {
 			return
 		}
-		if it.Status == Queued {
+		// !it.running: after a quick pause+resume the old run may still be closing its files.
+		// It calls schedule when it ends, and this item starts then.
+		if it.Status == Queued && !it.running && !now.Before(it.retryAt) {
 			ctx, cancel := context.WithCancel(context.Background())
-			it.Status, it.Error, it.cancel, it.done = Running, "", cancel, make(chan struct{})
+			done := make(chan struct{})
+			it.Status, it.cancel, it.done, it.running = Running, cancel, done, true
+			if it.retries == 0 {
+				it.Error = ""
+			}
 			active++
 			m.wg.Add(1)
-			go m.run(ctx, it)
+			go m.run(ctx, it, done)
 		}
 	}
 }
 
-func (m *Manager) run(ctx context.Context, it *Item) {
+func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 	defer m.wg.Done()
 	var err error
 	func() {
@@ -548,19 +692,47 @@ func (m *Manager) run(ctx context.Context, it *Item) {
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	defer close(it.done)
-	it.cancel, it.Speed = nil, 0
+	defer close(done) // this run's own channel, never a newer run's
+	it.cancel, it.Speed, it.running = nil, 0, false
 	switch {
 	case ctx.Err() != nil:
 		// Paused, removed or app closing: whoever cancelled already set the status.
+	case err != nil && transient(err) && it.retries < maxRetries:
+		it.retries++
+		log.Printf("download %s (%s) failed, retry %d: %v", it.ID, it.URL, it.retries, err)
+		delay := retryDelay(it.retries)
+		it.Status, it.retryAt = Queued, m.now().Add(delay)
+		time.AfterFunc(delay, m.checkSchedule)
+		it.Error = fmt.Sprintf("%s Retrying automatically (%d of %d)...", friendly(err), it.retries, maxRetries)
 	case err != nil:
 		log.Printf("download %s (%s) failed: %v", it.ID, it.URL, err)
 		it.Status, it.Error = Failed, friendly(err)
 	default:
-		it.Status, it.Done = Done, max(it.Size, it.Done)
+		it.Status, it.Done, it.Error, it.retries = Done, max(it.Size, it.Done), "", 0
+		markFromInternet(it.Path, it.URL)
+	}
+	if (it.Status == Done || it.Status == Failed) && ctx.Err() == nil && m.OnFinished != nil {
+		go m.OnFinished(*it)
 	}
 	m.saveLocked()
 	m.schedule()
+	m.checkAfterAllLocked()
+}
+
+// transient is true for problems that often fix themselves: a dropped connection, being
+// offline for a moment, or a busy server. Those are retried automatically.
+func transient(err error) bool {
+	var se *engine.StatusError
+	if errors.As(err, &se) {
+		return se.Code >= 500 || se.Code == http.StatusTooManyRequests || se.Code == http.StatusRequestTimeout
+	}
+	if errors.Is(err, engine.ErrWebPage) || errors.Is(err, engine.ErrNoSpace) ||
+		errors.Is(err, engine.ErrInsecureRedirect) || diskFull(err) || errors.Is(err, os.ErrPermission) {
+		return false
+	}
+	var nerr net.Error
+	return errors.As(err, &nerr) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, engine.ErrStalled) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED)
 }
 
 // friendly turns network errors into something a non-programmer understands.
@@ -569,7 +741,18 @@ func friendly(err error) string {
 	var dns *net.DNSError
 	var nerr net.Error
 	var uerr *url.Error
+	var se *engine.StatusError
 	switch {
+	case errors.As(err, &se):
+		switch {
+		case se.Code == http.StatusNotFound || se.Code == http.StatusGone:
+			return fmt.Sprintf("The file isn't on the server anymore (%d). The link may have expired.", se.Code)
+		case se.Code == http.StatusForbidden || se.Code == http.StatusUnauthorized:
+			return fmt.Sprintf("The server refused access (%d). The link may have expired or need a login: try starting it from your browser.", se.Code)
+		case se.Code >= 500:
+			return fmt.Sprintf("The server is having problems (%d).", se.Code)
+		}
+		return "The server said: " + se.Status
 	case errors.As(err, &dns):
 		return "Can't find the server " + dns.Name + ". Check the link and your internet."
 	case errors.Is(err, syscall.ECONNREFUSED):
@@ -614,15 +797,11 @@ func (m *Manager) progress(it *Item, done, size, speed int64) {
 
 func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 	m.mu.Lock()
-	path, header, conns, dir := it.Path, it.header, m.settings.Connections, m.settings.Dir
+	path, header, conns, client := it.Path, it.header, m.settings.Connections, m.client
 	m.mu.Unlock()
 
-	// The folder may have been deleted or be on a drive that was unplugged since it was chosen.
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return fmt.Errorf("can't use the download folder %s: %w", dir, err)
-	}
 	if path == "" {
-		info, err := engine.Probe(ctx, m.client, it.URL, header)
+		info, err := engine.Probe(ctx, client, it.URL, header)
 		if err != nil {
 			return err
 		}
@@ -637,7 +816,12 @@ func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 		m.saveLocked()
 		m.mu.Unlock()
 	}
-	final, err := engine.Download(ctx, m.client, engine.Options{
+	// The folder (or its category subfolder) may have been deleted, or be on a drive that
+	// was unplugged, since it was chosen.
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return fmt.Errorf("can't use the download folder %s: %w", filepath.Dir(path), err)
+	}
+	final, err := engine.Download(ctx, client, engine.Options{
 		URL: it.URL, Path: path, Connections: conns, Header: header, Limiter: m.limiter,
 		OnProgress: func(done, size, speed int64) { m.progress(it, done, size, speed) },
 	})
@@ -657,12 +841,15 @@ func (m *Manager) Check(ctx context.Context, link string, header http.Header) er
 	if m.hasActive(link) {
 		return ErrDuplicate
 	}
+	if len(link) > 8192 {
+		return errors.New("link is too long")
+	}
 	if strings.HasPrefix(link, "magnet:") {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	info, err := engine.Probe(ctx, m.client, link, header)
+	info, err := engine.Probe(ctx, m.httpClient(), link, header)
 	if err != nil {
 		return errors.New(friendly(err))
 	}
@@ -672,16 +859,214 @@ func (m *Manager) Check(ctx context.Context, link string, header http.Header) er
 	return nil
 }
 
+func (m *Manager) httpClient() *http.Client {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.client
+}
+
+// Refresh gives a paused or failed download a new link (when the old one expired) and
+// continues where it stopped. The new link must serve a file of the same size.
+func (m *Manager) Refresh(ctx context.Context, id, newURL string) error {
+	newURL = strings.TrimSpace(newURL)
+	u, err := url.Parse(newURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || len(newURL) > 8192 {
+		return errors.New("the new link must be an http or https link")
+	}
+	m.mu.Lock()
+	it := m.find(id)
+	if it == nil {
+		m.mu.Unlock()
+		return ErrNotFound
+	}
+	if it.Kind != KindHTTP || it.Status == Done {
+		m.mu.Unlock()
+		return errors.New("only unfinished normal downloads can get a new link")
+	}
+	if m.activeLocked(newURL, "") {
+		m.mu.Unlock()
+		return ErrDuplicate
+	}
+	path, size, header, client := it.Path, it.Size, it.header, m.client
+	m.mu.Unlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	info, err := engine.Probe(ctx, client, newURL, header)
+	if err != nil {
+		return errors.New(friendly(err))
+	}
+	if info.WebPage {
+		return engine.ErrWebPage
+	}
+	if path != "" && size > 0 {
+		if info.Size != size {
+			return fmt.Errorf("the new link is a different file (%s, but this download is %s)",
+				engine.Human(info.Size), engine.Human(size))
+		}
+		if !info.Ranges {
+			return errors.New("the new link's server can't continue a download, so it would start over")
+		}
+	}
+
+	// Stop it (if running) and wait, so nothing is writing while progress is moved over.
+	if err := m.Pause(id); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	running := it.done
+	busy := it.running
+	m.mu.Unlock()
+	if busy && running != nil {
+		select {
+		case <-running:
+		case <-time.After(15 * time.Second):
+			return errors.New("download is taking too long to stop; try again")
+		}
+	}
+	if path != "" {
+		if err := engine.Retarget(path, newURL, info.Validator); err != nil {
+			return err
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it.URL, it.Status, it.Error, it.retries, it.retryAt = newURL, Queued, "", 0, time.Time{}
+	m.saveLocked()
+	m.schedule()
+	return nil
+}
+
+// SetAfterAll chooses what happens once every download has finished: "", "sleep" or "shutdown".
+// It applies once, then resets.
+func (m *Manager) SetAfterAll(action string) error {
+	switch action {
+	case "", "sleep", "shutdown":
+	default:
+		return errors.New("unknown action")
+	}
+	if action != "" && m.OnPower == nil {
+		return errors.New("not supported on this system")
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.afterAll, m.powerAt = action, time.Time{}
+	return nil
+}
+
+// Power reports the chosen after-all action and, during the countdown, when it happens.
+func (m *Manager) Power() (string, time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.afterAll, m.powerAt
+}
+
+// checkAfterAllLocked starts the sleep/shutdown countdown when nothing is left to download.
+// Caller holds m.mu.
+func (m *Manager) checkAfterAllLocked() {
+	if m.afterAll == "" || !m.powerAt.IsZero() || m.closed {
+		return
+	}
+	for _, it := range m.items {
+		if it.Status == Running || it.Status == Queued {
+			return
+		}
+	}
+	action := m.afterAll
+	m.powerAt = m.now().Add(powerDelay)
+	time.AfterFunc(powerDelay, func() {
+		m.mu.Lock()
+		cancelled := m.afterAll != action || m.powerAt.IsZero()
+		m.afterAll, m.powerAt = "", time.Time{}
+		m.mu.Unlock()
+		if cancelled {
+			return
+		}
+		log.Printf("all downloads finished: %s", action)
+		if err := m.OnPower(action); err != nil {
+			log.Printf("%s failed: %v", action, err)
+		}
+	})
+}
+
+// batchPart matches one [001-100] or [a-z] range in a batch link.
+var batchPart = regexp.MustCompile(`\[(\d+)-(\d+)\]|\[([a-z])-([a-z])\]|\[([A-Z])-([A-Z])\]`)
+
+// MaxBatch is the most links one pattern may produce.
+const MaxBatch = 1000
+
+// ExpandBatch turns "https://x.com/photo[001-100].jpg" into the 100 links it stands for.
+// Ranges are only read after the host, so IPv6 addresses like [::1] are left alone.
+// The number of digits in the start (001) sets the zero padding.
+func ExpandBatch(link string) ([]string, error) {
+	i := strings.Index(link, "://")
+	if i < 0 {
+		return nil, errors.New("not a link")
+	}
+	slash := strings.Index(link[i+3:], "/")
+	if slash < 0 {
+		return nil, errors.New("no pattern like [1-10] after the site name")
+	}
+	head, rest := link[:i+3+slash], link[i+3+slash:]
+	locs := batchPart.FindAllStringSubmatchIndex(rest, -1)
+	if len(locs) == 0 {
+		return nil, errors.New("no pattern like [1-10] in the link")
+	}
+	out := []string{head}
+	prev := 0
+	for _, loc := range locs {
+		lit := rest[prev:loc[0]]
+		var values []string
+		switch {
+		case loc[2] >= 0: // numbers
+			a, b := rest[loc[2]:loc[3]], rest[loc[4]:loc[5]]
+			from, err1 := strconv.Atoi(a)
+			to, err2 := strconv.Atoi(b)
+			if err1 != nil || err2 != nil || from > to {
+				return nil, fmt.Errorf("bad range [%s-%s]", a, b)
+			}
+			if to-from+1 > MaxBatch {
+				return nil, fmt.Errorf("a pattern can make at most %d links", MaxBatch)
+			}
+			for n := from; n <= to; n++ {
+				values = append(values, fmt.Sprintf("%0*d", len(a), n))
+			}
+		default: // letters: groups 3-4 are [a-z], groups 5-6 are [A-Z]
+			g := 6
+			if loc[6] < 0 {
+				g = 10
+			}
+			a, b := rest[loc[g]], rest[loc[g+2]]
+			if a > b {
+				return nil, fmt.Errorf("bad range [%c-%c]", a, b)
+			}
+			for c := a; c <= b; c++ {
+				values = append(values, string(c))
+			}
+		}
+		if len(out)*len(values) > MaxBatch {
+			return nil, fmt.Errorf("a pattern can make at most %d links", MaxBatch)
+		}
+		next := make([]string, 0, len(out)*len(values))
+		for _, o := range out {
+			for _, v := range values {
+				next = append(next, o+lit+v)
+			}
+		}
+		out = next
+		prev = loc[1]
+	}
+	for j := range out {
+		out[j] += rest[prev:]
+	}
+	return out, nil
+}
+
 // hasActive reports whether link is in the list and not finished.
 func (m *Manager) hasActive(link string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for _, it := range m.items {
-		if it.URL == link && it.Status != Done {
-			return true
-		}
-	}
-	return false
+	return m.activeLocked(link, "")
 }
 
 // freePathLocked picks a file name in the download folder that neither an existing file
@@ -689,12 +1074,18 @@ func (m *Manager) hasActive(link string) bool {
 func (m *Manager) freePathLocked(name string) string {
 	ext := filepath.Ext(name)
 	stem := strings.TrimSuffix(name, ext)
+	dir := m.settings.Dir
+	if m.settings.Categories {
+		if c := category(name); c != "" {
+			dir = filepath.Join(dir, c)
+		}
+	}
 	for i := 0; ; i++ {
 		n := name
 		if i > 0 {
 			n = fmt.Sprintf("%s (%d)%s", stem, i, ext)
 		}
-		p := filepath.Join(m.settings.Dir, n)
+		p := filepath.Join(dir, n)
 		if m.pathTakenLocked(p) {
 			continue
 		}

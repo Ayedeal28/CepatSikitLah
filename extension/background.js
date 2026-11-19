@@ -47,6 +47,8 @@ async function sendToApp(item) {
 
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
+  // Private windows stay private: never put their downloads in the app's saved list.
+  if (item.incognito) return;
   // blob:, data: and file: downloads only exist inside the browser; leave them alone.
   if (!/^https?:/i.test(url) || !(await catching(item))) return;
   try {

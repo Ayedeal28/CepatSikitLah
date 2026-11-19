@@ -43,13 +43,26 @@ func wait(ctx context.Context, lim *rate.Limiter, n int) error {
 // idleTimeout drops a connection that sends no data for this long, so it can be retried.
 var idleTimeout = 20 * time.Second
 
-var errStalled = errors.New("connection stalled")
+var ErrStalled = errors.New("connection stalled")
+
+// StatusError is an HTTP error answer from the server, such as 404 or 503.
+type StatusError struct {
+	Code   int
+	Status string
+}
+
+func (e *StatusError) Error() string { return "server returned " + e.Status }
 
 // NewClient returns a client tuned for many parallel connections to one server.
-func NewClient() *http.Client {
+// proxy is the proxy setting (see ProxyFunc); "" uses the system proxy.
+func NewClient(proxy string) (*http.Client, error) {
+	proxyFn, err := ProxyFunc(proxy)
+	if err != nil {
+		return nil, err
+	}
 	return &http.Client{
 		Transport: &http.Transport{
-			Proxy:                 http.ProxyFromEnvironment,
+			Proxy:                 proxyFn,
 			ResponseHeaderTimeout: 30 * time.Second,
 			TLSHandshakeTimeout:   15 * time.Second,
 			MaxIdleConnsPerHost:   64, // default is 2: retries and splits would reconnect every time
@@ -57,7 +70,19 @@ func NewClient() *http.Client {
 			// it would squeeze all "parallel" connections into one TCP stream.
 		},
 		CheckRedirect: checkRedirect,
+	}, nil
+}
+
+// Retarget points saved progress at a new link for the same file (an expired link that
+// was refreshed), so the download continues instead of starting over. The caller must
+// have checked that the new link serves a file of the same size.
+func Retarget(path, newURL, validator string) error {
+	st := loadState(path + ".state.json")
+	if st == nil {
+		return nil // nothing saved yet: the download simply starts with the new link
 	}
+	st.URL, st.Validator = newURL, validator
+	return (&job{st: st}).save(path + ".state.json")
 }
 
 var ErrInsecureRedirect = errors.New("the server tried to switch this secure (https) link to an insecure (http) one, so it was stopped for your safety")
@@ -168,7 +193,7 @@ func Probe(ctx context.Context, client *http.Client, rawURL string, header http.
 	case http.StatusOK:
 		info.Size = resp.ContentLength
 	default:
-		return info, fmt.Errorf("server returned %s", resp.Status)
+		return info, &StatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	return info, nil
 }
@@ -248,6 +273,11 @@ func Download(ctx context.Context, client *http.Client, opt Options) (string, er
 
 	statePath, partPath := opt.Path+".state.json", opt.Path+".part"
 	st := loadState(statePath)
+	// Saved progress is only true if the .part file it describes is still there, whole.
+	// Without this, a deleted .part would resume as a file full of zeros.
+	if fi, err := os.Stat(partPath); err != nil || fi.Size() != info.Size {
+		st = nil
+	}
 	if st == nil || st.URL != opt.URL || st.Size != info.Size || st.Validator != info.Validator {
 		st = newState(opt.URL, info.Size, info.Validator, opt.Connections)
 	}
@@ -460,11 +490,11 @@ func (j *job) fetchChunk(ctx context.Context, c *chunk) error {
 func (j *job) fetchOnce(parent context.Context, c *chunk) (err error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	idle := time.AfterFunc(idleTimeout, func() { cancel(errStalled) })
+	idle := time.AfterFunc(idleTimeout, func() { cancel(ErrStalled) })
 	defer idle.Stop()
 	defer func() {
-		if err != nil && context.Cause(ctx) == errStalled {
-			err = errStalled
+		if err != nil && context.Cause(ctx) == ErrStalled {
+			err = ErrStalled
 		}
 	}()
 
@@ -596,11 +626,11 @@ func (j *job) save(p string) error {
 func downloadSingle(parent context.Context, client *http.Client, opt Options) (final string, err error) {
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)
-	idle := time.AfterFunc(idleTimeout, func() { cancel(errStalled) })
+	idle := time.AfterFunc(idleTimeout, func() { cancel(ErrStalled) })
 	defer idle.Stop()
 	defer func() {
-		if err != nil && context.Cause(ctx) == errStalled {
-			err = errStalled
+		if err != nil && context.Cause(ctx) == ErrStalled {
+			err = ErrStalled
 		}
 	}()
 
@@ -614,7 +644,7 @@ func downloadSingle(parent context.Context, client *http.Client, opt Options) (f
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("server returned %s", resp.Status)
+		return "", &StatusError{Code: resp.StatusCode, Status: resp.Status}
 	}
 	part := opt.Path + ".part"
 	f, err := os.Create(part)

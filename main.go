@@ -17,6 +17,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -75,6 +76,9 @@ func main() {
 		fatal(err)
 	}
 	a := &app{m: m}
+	m.OnFinished = a.notify
+	m.OnPower = power
+	refreshAutostart()
 	mux := api.New(m, a.status)
 	a.windowRoutes(mux)
 
@@ -103,9 +107,16 @@ func main() {
 		MinHeight:         360,
 		BackgroundColour:  &options.RGBA{R: 250, G: 250, B: 249, A: 255},
 		AssetServer:       &assetserver.Options{Assets: assets, Handler: mux},
-		HideWindowOnClose: true, // closing hides to the tray; downloads keep going
+		HideWindowOnClose: true,                                     // closing hides to the tray; downloads keep going
+		StartHidden:       slices.Contains(os.Args[1:], "--hidden"), // started with Windows
 		OnStartup: func(ctx context.Context) {
+			a.mu.Lock()
 			a.ctx = ctx
+			a.mu.Unlock()
+			if err := wruntime.InitializeNotifications(ctx); err != nil {
+				log.Printf("notifications unavailable: %v", err)
+			}
+			wruntime.OnNotificationResponse(ctx, func(wruntime.NotificationResult) { a.show() })
 			go a.tray()
 			go a.watchClipboard()
 			go a.checkUpdate()
@@ -124,6 +135,24 @@ func main() {
 	})
 	if err != nil {
 		fatal(err)
+	}
+}
+
+// notify shows a Windows notification when a download finishes or fails for good.
+// Clicking it opens the window.
+func (a *app) notify(it manager.Item) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return // finished before the window was ready (a resumed download): no notification
+	}
+	opt := wruntime.NotificationOptions{ID: it.ID, Title: "Download finished", Body: it.Name}
+	if it.Status == manager.Failed {
+		opt.Title, opt.Body = "Download failed", it.Name+": "+it.Error
+	}
+	if err := wruntime.SendNotification(ctx, opt); err != nil {
+		log.Printf("notification: %v", err)
 	}
 }
 
@@ -159,7 +188,7 @@ func (a *app) tray() {
 func (a *app) status() map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	out := map[string]any{"version": version, "listenError": a.listenErr, "clipboard": a.clip}
+	out := map[string]any{"version": version, "listenError": a.listenErr, "clipboard": a.clip, "autostart": autostart()}
 	if a.update != nil {
 		out["update"] = a.update
 	}
@@ -177,6 +206,20 @@ func (a *app) windowRoutes(mux *http.ServeMux) {
 			return
 		}
 		reply(w, map[string]string{"dir": dir})
+	})
+	mux.HandleFunc("POST /api/autostart", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			On bool `json:"on"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&req); err != nil {
+			replyErr(w, errors.New("bad request body"))
+			return
+		}
+		if err := setAutostart(req.On); err != nil {
+			replyErr(w, err)
+			return
+		}
+		reply(w, map[string]bool{"on": autostart()})
 	})
 	mux.HandleFunc("POST /api/clipboard-dismiss", func(w http.ResponseWriter, r *http.Request) {
 		a.mu.Lock()

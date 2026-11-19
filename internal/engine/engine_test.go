@@ -106,6 +106,23 @@ func TestResume(t *testing.T) {
 	}
 }
 
+// Saved progress without its .part file must not resume into a file full of zeros.
+func TestMissingPartRestarts(t *testing.T) {
+	data := testData(1 << 20)
+	srv := httptest.NewServer(serve(data))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "f.bin")
+	st := newState(srv.URL, int64(len(data)), "", 4)
+	for _, c := range st.Chunks {
+		c.Done = c.End - c.Start + 1 // claims everything is done...
+	}
+	(&job{st: st}).save(out + ".state.json") // ...but there is no .part file
+	if err := dl(t, srv, out, 4); err != nil {
+		t.Fatal(err)
+	}
+	check(t, out, data)
+}
+
 func TestFileChangedRestartsFromZero(t *testing.T) {
 	data := testData(1 << 20)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -64,7 +64,9 @@ function metaText(it) {
   switch (it.status) {
     case "done": return size(it.size) + " · done";
     case "error": return "Error: " + it.error;
-    case "queued": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") +
+    case "queued":
+      if (it.error) return it.error; // waiting for an automatic retry
+      return (known ? size(it.done) + " / " + size(it.size) + " · " : "") +
       (waitingForSchedule ? "waiting for schedule" : "waiting");
     case "paused": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") + "paused";
     default:
@@ -82,6 +84,8 @@ function makeRow(id) {
     act(() => api(running ? "/api/pause" : "/api/resume", { id }));
   };
   li.querySelector(".open").onclick = () => act(() => api("/api/open", { id }));
+  li.querySelector(".openfile").onclick = () => act(() => api("/api/open-file", { id }));
+  li.querySelector(".relink").onclick = () => openRelink(id);
   li.querySelector(".files").onclick = () => openFiles(id);
   li.querySelector(".remove").onclick = () => askRemove(id);
   return li;
@@ -104,6 +108,10 @@ function render(items) {
     const pct = it.status === "done" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
     li.querySelector(".fill").style.width = pct + "%";
     li.querySelector(".files").hidden = !(it.files && it.files.length > 1);
+    li.querySelector(".openfile").hidden = it.status !== "done";
+    // A new link helps when the old one stopped working: paused, failed, or waiting to retry.
+    li.querySelector(".relink").hidden = !(it.kind === "http" &&
+      (it.status === "paused" || it.status === "error" || (it.status === "queued" && it.error)));
     const running = it.status === "downloading" || it.status === "queued";
     const t = li.querySelector(".toggle");
     t.classList.toggle("play", !running);
@@ -142,7 +150,16 @@ async function refresh() {
     if (data.update) $("#update-text").textContent = `Version ${data.update.version} is available.`;
     $("#sched").hidden = !waitingForSchedule;
     if (waitingForSchedule) {
-      $("#sched").textContent = `Schedule is on: downloads run between ${settings.from} and ${settings.to}.`;
+      const days = (settings.days || []).length ? " on " + dayNames(settings.days) : "";
+      $("#sched").textContent = `Schedule is on: downloads run between ${settings.from} and ${settings.to}${days}.`;
+    }
+    autostartOn = !!data.autostart;
+    const p = data.power || {};
+    if (document.activeElement !== $("#after")) $("#after").value = p.action || "";
+    $("#power").hidden = p.seconds === undefined;
+    if (p.seconds !== undefined) {
+      const what = p.action === "shutdown" ? "Shutting down" : "Going to sleep";
+      $("#power-text").textContent = `All downloads finished. ${what} in ${Math.max(0, p.seconds)} seconds.`;
     }
   } catch (e) {
     notice(e.message, true);
@@ -151,9 +168,25 @@ async function refresh() {
   }
 }
 
+const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+function dayNames(days) {
+  return [1, 2, 3, 4, 5, 6, 0].filter((d) => days.includes(d)).map((d) => DAY_NAMES[d]).join(", ");
+}
+let autostartOn = false;
+
+// A [001-100] or [a-z] range after the site name means a batch of numbered files.
+const BATCH = /^[a-z]+:\/\/[^/]+\/.*\[(\d+-\d+|[a-z]-[a-z]|[A-Z]-[A-Z])\]/;
+
 async function addLink(link) {
   link = link.trim();
   if (!link) return;
+  if (BATCH.test(link) && confirm("This link has a range like [1-10]. Download every file it matches?")) {
+    await act(async () => {
+      const r = await api("/api/add", { url: link, batch: true });
+      notice(`Added ${r.added} downloads` + (r.skipped ? ` (${r.skipped} already in the list)` : "") + ".");
+    });
+    return;
+  }
   await act(() => api("/api/add", { url: link }));
 }
 
@@ -274,7 +307,9 @@ $("#f-none").onclick = () => { $("#f-list").querySelectorAll("input").forEach((b
 
 // --- settings ---
 function syncSchedInputs() {
-  $("#s-from").disabled = $("#s-to").disabled = !$("#s-sched").checked;
+  const off = !$("#s-sched").checked;
+  $("#s-from").disabled = $("#s-to").disabled = off;
+  $("#s-days").disabled = off;
 }
 $("#s-sched").onchange = syncSchedInputs;
 $("#open-settings").onclick = () => {
@@ -286,6 +321,12 @@ $("#open-settings").onclick = () => {
   $("#s-sched").checked = settings.schedule;
   $("#s-from").value = settings.from;
   $("#s-to").value = settings.to;
+  const days = settings.days || [];
+  // No days saved means every day, so show them all ticked.
+  $("#s-days").querySelectorAll("input").forEach((b) => (b.checked = !days.length || days.includes(Number(b.value))));
+  $("#s-cat").checked = settings.categories;
+  $("#s-auto").checked = autostartOn;
+  $("#s-proxy").value = settings.proxy || "";
   syncSchedInputs();
   $("#s-error").hidden = true;
   $("#settings").showModal();
@@ -306,7 +347,12 @@ $("#s-save").onclick = async (e) => {
   e.preventDefault();
   const form = $("#settings-form");
   if (!form.reportValidity()) return;
+  const picked = [...$("#s-days").querySelectorAll("input:checked")].map((b) => Number(b.value));
+  if ($("#s-sched").checked && !picked.length) return showSettingsError("Tick at least one day for the schedule.");
   try {
+    if ($("#s-auto").checked !== autostartOn) {
+      autostartOn = (await api("/api/autostart", { on: $("#s-auto").checked })).on;
+    }
     settings = await api("/api/settings", {
       dir: $("#s-dir").value.trim(),
       connections: Number($("#s-conn").value),
@@ -315,12 +361,41 @@ $("#s-save").onclick = async (e) => {
       schedule: $("#s-sched").checked,
       from: $("#s-from").value || settings.from,
       to: $("#s-to").value || settings.to,
+      days: picked.length === 7 ? [] : picked, // all seven = every day
+      categories: $("#s-cat").checked,
+      proxy: $("#s-proxy").value.trim(),
     });
     $("#settings").close();
   } catch (err) {
     showSettingsError(err.message);
   }
 };
+
+// --- when all done: sleep / shut down ---
+$("#after").onchange = () => act(() => api("/api/after", { action: $("#after").value }));
+$("#power-cancel").onclick = () => act(() => api("/api/after", { action: "" }));
+
+// --- new link for an expired download ---
+function openRelink(id) {
+  $("#rl-url").value = "";
+  $("#rl-error").hidden = true;
+  $("#rl-save").onclick = async (e) => {
+    e.preventDefault();
+    if (!$("#relink-form").reportValidity()) return;
+    $("#rl-save").disabled = true;
+    try {
+      await api("/api/refresh", { id, url: $("#rl-url").value.trim() });
+      $("#relink").close();
+      refresh();
+    } catch (err) {
+      $("#rl-error").textContent = err.message;
+      $("#rl-error").hidden = false;
+    } finally {
+      $("#rl-save").disabled = false;
+    }
+  };
+  $("#relink").showModal();
+}
 
 refresh();
 setInterval(refresh, 1000);

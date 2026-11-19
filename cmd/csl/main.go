@@ -36,7 +36,11 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
-	client := engine.NewClient()
+	client, err := engine.NewClient("")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
 
 	if *out == "" {
 		*out = engine.SafeName(path.Base(u.Path))

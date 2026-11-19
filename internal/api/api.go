@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/Ayedeal28/CepatSikitLah/internal/manager"
 )
@@ -35,7 +36,42 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			out = status()
 		}
 		out["items"], out["settings"], out["waitingForSchedule"] = m.List(), m.Settings(), m.WaitingForSchedule()
+		action, at := m.Power()
+		power := map[string]any{"action": action}
+		if !at.IsZero() {
+			power["seconds"] = int(time.Until(at).Seconds())
+		}
+		out["power"] = power
 		reply(w, out)
+	})
+
+	mux.HandleFunc("POST /api/refresh", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := m.Refresh(r.Context(), req.ID, req.URL); err != nil {
+			fail(w, addStatus(err), err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
+	})
+
+	mux.HandleFunc("POST /api/after", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action string `json:"action"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := m.SetAfterAll(req.Action); err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
 	})
 
 	mux.HandleFunc("POST /api/torrent-files", func(w http.ResponseWriter, r *http.Request) {
@@ -65,6 +101,8 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			// Check asks the server first, so the extension only cancels the browser's
 			// download when the app can really take it.
 			Check bool `json:"check"`
+			// Batch expands a pattern like photo[001-100].jpg into many downloads.
+			Batch bool `json:"batch"`
 		}
 		if !decode(w, r, &req) {
 			return
@@ -81,6 +119,23 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 				return
 			}
 			header.Set("Cookie", req.Cookie)
+		}
+		if req.Batch {
+			links, err := manager.ExpandBatch(strings.TrimSpace(req.URL))
+			if err != nil {
+				fail(w, http.StatusBadRequest, err)
+				return
+			}
+			added, skipped := 0, 0
+			for _, l := range links {
+				if _, err := m.Add(l, header); err != nil {
+					skipped++ // usually "already in your list"
+				} else {
+					added++
+				}
+			}
+			reply(w, map[string]int{"added": added, "skipped": skipped})
+			return
 		}
 		if req.Check {
 			if err := m.Check(r.Context(), req.URL, header); err != nil {
@@ -130,6 +185,13 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 	mux.HandleFunc("POST /api/pause", byID(func(req idRequest) error { return m.Pause(req.ID) }))
 	mux.HandleFunc("POST /api/resume", byID(func(req idRequest) error { return m.Resume(req.ID) }))
 	mux.HandleFunc("POST /api/remove", byID(func(req idRequest) error { return m.Remove(req.ID, req.DeleteFiles) }))
+	mux.HandleFunc("POST /api/open-file", byID(func(req idRequest) error {
+		p, err := m.FinishedPath(req.ID)
+		if err != nil {
+			return err
+		}
+		return openFile(p)
+	}))
 	mux.HandleFunc("POST /api/open", byID(func(req idRequest) error {
 		p, err := m.Path(req.ID)
 		if err != nil {
@@ -206,11 +268,18 @@ func fail(w http.ResponseWriter, status int, err error) {
 //   - are addressed to our exact host:port (blocks DNS-rebinding tricks),
 //   - don't come from a web page origin (only browser extensions or local tools),
 //   - carry the X-CSL header, which a web page can't add without a CORS preflight
-//     that we never approve.
+//     that we never approve,
+//   - are one of the two things the extension needs: ping and add. Everything else
+//     (settings, open file, delete, history, shutdown) only works inside the app's own
+//     window, so another extension or program can't use the port to, say, move the
+//     download folder into Windows' Startup folder or read your download history.
 func Guard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		origin := r.Header.Get("Origin")
+		route := r.Method + " " + r.URL.Path
 		switch {
+		case route != "GET /api/ping" && route != "POST /api/add":
+			fail(w, http.StatusForbidden, errors.New("only available inside the app window"))
 		case r.Host != Addr:
 			fail(w, http.StatusForbidden, errors.New("wrong host"))
 		case origin != "" && !strings.HasPrefix(origin, "chrome-extension://") && !strings.HasPrefix(origin, "moz-extension://"):
