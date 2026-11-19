@@ -18,11 +18,14 @@ browser extension, clicking a download in your browser sends it to the app autom
 
 ## Install the app (Windows)
 
-Build it yourself (needs [Go](https://go.dev/dl/) 1.27+; no C compiler needed):
+Build it yourself (needs [Go](https://go.dev/dl/) 1.27+ and `make`; no C compiler needed):
 
 ```bash
-go build -tags desktop,production -ldflags "-H windowsgui -s -w" -o CepatSikitLah.exe .
+make
 ```
+
+Without `make`, run the same command it does:
+`go build -tags desktop,production -ldflags "-H windowsgui -s -w" -o CepatSikitLah.exe .`
 
 Then run `CepatSikitLah.exe`. It needs the Microsoft Edge WebView2 runtime, which comes with
 Windows 10 and 11.
@@ -42,7 +45,7 @@ running, your browser just downloads as usual.
 ## Command-line version
 
 ```bash
-go build -o csl.exe ./cmd/csl
+make cli
 ./csl.exe -n 8 https://example.com/big-file.iso
 ```
 
@@ -88,7 +91,7 @@ extension/         browser extension
 
 ## Contributing
 
-Pull requests welcome. Run `go test ./...` before sending one.
+Pull requests welcome. Run `make test` before sending one.
 
 ## License
 
