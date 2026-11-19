@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,7 +50,8 @@ func check(t *testing.T, out string, want []byte) {
 }
 
 func dl(t *testing.T, srv *httptest.Server, out string, n int) error {
-	return Download(context.Background(), srv.Client(), Options{URL: srv.URL, Path: out, Connections: n})
+	_, err := Download(context.Background(), srv.Client(), Options{URL: srv.URL, Path: out, Connections: n})
+	return err
 }
 
 func TestParallel(t *testing.T) {
@@ -213,7 +215,7 @@ func TestSpeedLimit(t *testing.T) {
 	out := filepath.Join(t.TempDir(), "f.bin")
 	lim := rate.NewLimiter(512<<10, LimiterBurst) // 512 KiB/s
 	start := time.Now()
-	err := Download(context.Background(), srv.Client(), Options{URL: srv.URL, Path: out, Connections: 4, Limiter: lim})
+	_, err := Download(context.Background(), srv.Client(), Options{URL: srv.URL, Path: out, Connections: 4, Limiter: lim})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -221,6 +223,69 @@ func TestSpeedLimit(t *testing.T) {
 	// 1 MiB at 512 KiB/s, minus the first burst: about 1.75s. Unlimited it's milliseconds.
 	if d := time.Since(start); d < 1500*time.Millisecond {
 		t.Fatalf("finished in %v; limit not applied", d)
+	}
+}
+
+func TestWebPageRefused(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		io.WriteString(w, "<html>please log in</html>")
+	}))
+	defer srv.Close()
+	if err := dl(t, srv, filepath.Join(t.TempDir(), "f.zip"), 2); !errors.Is(err, ErrWebPage) {
+		t.Fatalf("want ErrWebPage, got %v", err)
+	}
+}
+
+func TestHTMLAttachmentAllowed(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Content-Disposition", `attachment; filename="page.html"`)
+		io.WriteString(w, "<html>saved on purpose</html>")
+	}))
+	defer srv.Close()
+	if err := dl(t, srv, filepath.Join(t.TempDir(), "page.html"), 2); err != nil {
+		t.Fatalf("an HTML file sent as a download should work, got %v", err)
+	}
+}
+
+func TestInsecureRedirectBlocked(t *testing.T) {
+	req := func(u string) *http.Request { r, _ := http.NewRequest("GET", u, nil); return r }
+	if err := checkRedirect(req("http://x.example/f"), []*http.Request{req("https://x.example/f")}); !errors.Is(err, ErrInsecureRedirect) {
+		t.Errorf("https -> http: got %v", err)
+	}
+	if err := checkRedirect(req("https://cdn.example/f"), []*http.Request{req("http://x.example/f")}); err != nil {
+		t.Errorf("http -> https should be fine: %v", err)
+	}
+	if err := checkRedirect(req("file:///C:/x"), []*http.Request{req("https://x.example/f")}); err == nil {
+		t.Error("redirect to file: allowed")
+	}
+}
+
+func TestFinishNeverOverwrites(t *testing.T) {
+	dir := t.TempDir()
+	want := filepath.Join(dir, "movie.mp4")
+	os.WriteFile(want, []byte("user's own file"), 0o644)
+	os.WriteFile(want+".part", []byte("new download"), 0o644)
+	got, err := finish(want+".part", want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != filepath.Join(dir, "movie (1).mp4") {
+		t.Fatalf("saved as %s", got)
+	}
+	if b, _ := os.ReadFile(want); string(b) != "user's own file" {
+		t.Fatal("existing file was overwritten")
+	}
+}
+
+func TestNotEnoughSpace(t *testing.T) {
+	err := checkSpace(filepath.Join(t.TempDir(), "huge.iso"), 1<<60) // an exabyte
+	if !errors.Is(err, ErrNoSpace) {
+		t.Fatalf("want ErrNoSpace, got %v", err)
+	}
+	if err := checkSpace(filepath.Join(t.TempDir(), "small.zip"), 1024); err != nil {
+		t.Fatalf("1 KB should fit: %v", err)
 	}
 }
 

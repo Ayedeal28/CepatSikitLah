@@ -66,6 +66,17 @@ func TestAddValidation(t *testing.T) {
 			t.Errorf("%s: got %d, want 400", body, rec.Code)
 		}
 	}
+	// The same link twice: 409, which the extension reads as "the app already has it".
+	codes := []int{}
+	for range 2 {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/add", strings.NewReader(`{"url":"https://dup.invalid/a.zip"}`)))
+		codes = append(codes, rec.Code)
+	}
+	if codes[1] != http.StatusConflict {
+		t.Errorf("duplicate add: got %v, want second to be 409", codes)
+	}
+
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest("POST", "/api/pause", strings.NewReader(`{"id":"nope"}`)))
 	if rec.Code != http.StatusNotFound {

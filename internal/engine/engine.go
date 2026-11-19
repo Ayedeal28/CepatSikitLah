@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -46,14 +47,33 @@ var errStalled = errors.New("connection stalled")
 
 // NewClient returns a client tuned for many parallel connections to one server.
 func NewClient() *http.Client {
-	return &http.Client{Transport: &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
-		ResponseHeaderTimeout: 30 * time.Second,
-		TLSHandshakeTimeout:   15 * time.Second,
-		MaxIdleConnsPerHost:   64, // default is 2: retries and splits would reconnect every time
-		// HTTP/2 is deliberately off (custom Transport without ForceAttemptHTTP2):
-		// it would squeeze all "parallel" connections into one TCP stream.
-	}}
+	return &http.Client{
+		Transport: &http.Transport{
+			Proxy:                 http.ProxyFromEnvironment,
+			ResponseHeaderTimeout: 30 * time.Second,
+			TLSHandshakeTimeout:   15 * time.Second,
+			MaxIdleConnsPerHost:   64, // default is 2: retries and splits would reconnect every time
+			// HTTP/2 is deliberately off (custom Transport without ForceAttemptHTTP2):
+			// it would squeeze all "parallel" connections into one TCP stream.
+		},
+		CheckRedirect: checkRedirect,
+	}
+}
+
+var ErrInsecureRedirect = errors.New("the server tried to switch this secure (https) link to an insecure (http) one, so it was stopped for your safety")
+
+func checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= 10 {
+		return errors.New("too many redirects")
+	}
+	if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+		return fmt.Errorf("redirect to unsupported link type %q", req.URL.Scheme)
+	}
+	// A file fetched over plain http can be swapped on the way; don't let https quietly become http.
+	if via[0].URL.Scheme == "https" && req.URL.Scheme == "http" {
+		return ErrInsecureRedirect
+	}
+	return nil
 }
 
 // Info is what the server tells us before downloading.
@@ -62,7 +82,13 @@ type Info struct {
 	Ranges    bool   // server can send parts of the file
 	Name      string // safe file name suggested by the server or URL
 	Validator string // ETag or Last-Modified, to detect the file changing between runs
+	WebPage   bool   // the server sent an HTML page, not a file (often a login page)
 }
+
+var ErrWebPage = errors.New("this link opens a web page, not a file. If the site needs you to log in, start the download from your browser")
+
+// ErrNoSpace is returned (wrapped, with sizes) when the disk can't hold the file.
+var ErrNoSpace = errors.New("not enough disk space")
 
 // Options for one download.
 type Options struct {
@@ -123,6 +149,9 @@ func Probe(ctx context.Context, client *http.Client, rawURL string, header http.
 	resp.Body.Close()
 
 	info := Info{Size: -1, Name: nameFrom(resp)}
+	ct, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	disp, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Disposition"))
+	info.WebPage = (ct == "text/html" || ct == "application/xhtml+xml") && disp != "attachment"
 	if v := resp.Header.Get("ETag"); v != "" && !strings.HasPrefix(v, "W/") {
 		info.Validator = v
 	} else {
@@ -194,8 +223,9 @@ type job struct {
 }
 
 // Download fetches opt.URL into opt.Path. If interrupted (ctx cancelled or an error),
-// calling it again with the same URL and Path resumes.
-func Download(ctx context.Context, client *http.Client, opt Options) error {
+// calling it again with the same URL and Path resumes. It returns the path the file was
+// saved as: opt.Path, or "name (1).ext" if a file appeared at opt.Path meanwhile.
+func Download(ctx context.Context, client *http.Client, opt Options) (string, error) {
 	if opt.Connections < 1 {
 		opt.Connections = 1
 	}
@@ -204,9 +234,15 @@ func Download(ctx context.Context, client *http.Client, opt Options) error {
 	}
 	info, err := Probe(ctx, client, opt.URL, opt.Header)
 	if err != nil {
-		return err
+		return "", err
+	}
+	if info.WebPage {
+		return "", ErrWebPage
 	}
 	if !info.Ranges {
+		if err := checkSpace(opt.Path, info.Size); err != nil {
+			return "", err
+		}
 		return downloadSingle(ctx, client, opt)
 	}
 
@@ -215,14 +251,17 @@ func Download(ctx context.Context, client *http.Client, opt Options) error {
 	if st == nil || st.URL != opt.URL || st.Size != info.Size || st.Validator != info.Validator {
 		st = newState(opt.URL, info.Size, info.Validator, opt.Connections)
 	}
+	if err := checkSpace(opt.Path, (&job{st: st}).remaining()); err != nil {
+		return "", err
+	}
 
 	f, err := os.OpenFile(partPath, os.O_RDWR|os.O_CREATE, 0o644)
 	if err != nil {
-		return err
+		return "", err
 	}
 	if err := f.Truncate(info.Size); err != nil {
 		f.Close()
-		return err
+		return "", err
 	}
 
 	j := &job{opt: opt, client: client, f: f, st: st}
@@ -262,18 +301,73 @@ func Download(ctx context.Context, client *http.Client, opt Options) error {
 	if firstErr != nil {
 		f.Close()
 		if serr := j.save(statePath); serr != nil {
-			return errors.Join(firstErr, serr)
+			return "", errors.Join(firstErr, serr)
 		}
-		return firstErr
+		return "", firstErr
 	}
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
-	if err := os.Rename(partPath, opt.Path); err != nil {
-		return err
+	final, err := finish(partPath, opt.Path)
+	if err != nil {
+		return "", err
 	}
 	os.Remove(statePath)
+	return final, nil
+}
+
+// spaceMargin is kept free so a full download can't leave Windows with zero bytes.
+const spaceMargin = 50 << 20
+
+// checkSpace fails early when the disk can't hold need more bytes.
+func checkSpace(target string, need int64) error {
+	if need <= 0 {
+		return nil
+	}
+	free, err := FreeSpace(filepath.Dir(target))
+	if err != nil {
+		return nil // can't tell (network drive etc.): let the writes find out
+	}
+	if free < need+spaceMargin {
+		return fmt.Errorf("%w: this file needs %s more but only %s is free", ErrNoSpace, Human(need), Human(free))
+	}
 	return nil
+}
+
+// finish moves the finished .part file to want, or to "name (n).ext" if something
+// already exists at want, so a finished download never overwrites a file.
+// shortcut: check-then-rename has a tiny race window; use a no-replace rename if it ever matters.
+func finish(part, want string) (string, error) {
+	ext := filepath.Ext(want)
+	stem := strings.TrimSuffix(want, ext)
+	for i := 0; i < 1000; i++ {
+		p := want
+		if i > 0 {
+			p = fmt.Sprintf("%s (%d)%s", stem, i, ext)
+		}
+		if _, err := os.Lstat(p); err == nil {
+			continue
+		}
+		return p, os.Rename(part, p)
+	}
+	return "", fmt.Errorf("couldn't find a free name for %s", want)
+}
+
+// Human formats a byte count like "1.5 GiB".
+func Human(b int64) string {
+	if b < 0 {
+		return "?"
+	}
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
 }
 
 func newState(rawURL string, size int64, validator string, n int) *state {
@@ -499,23 +593,33 @@ func (j *job) save(p string) error {
 }
 
 // downloadSingle is used when the server can't send parts: one connection, no resume.
-func downloadSingle(ctx context.Context, client *http.Client, opt Options) error {
+func downloadSingle(parent context.Context, client *http.Client, opt Options) (final string, err error) {
+	ctx, cancel := context.WithCancelCause(parent)
+	defer cancel(nil)
+	idle := time.AfterFunc(idleTimeout, func() { cancel(errStalled) })
+	defer idle.Stop()
+	defer func() {
+		if err != nil && context.Cause(ctx) == errStalled {
+			err = errStalled
+		}
+	}()
+
 	req, err := newGet(ctx, opt.URL, opt.Header)
 	if err != nil {
-		return err
+		return "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("server returned %s", resp.Status)
+		return "", fmt.Errorf("server returned %s", resp.Status)
 	}
 	part := opt.Path + ".part"
 	f, err := os.Create(part)
 	if err != nil {
-		return err
+		return "", err
 	}
 	size := resp.ContentLength
 	var done int64
@@ -524,13 +628,14 @@ func downloadSingle(ctx context.Context, client *http.Client, opt Options) error
 	for {
 		nr, rerr := resp.Body.Read(buf)
 		if nr > 0 {
+			idle.Reset(idleTimeout)
 			if _, err := f.Write(buf[:nr]); err != nil {
 				f.Close()
-				return err
+				return "", err
 			}
 			if err := wait(ctx, opt.Limiter, nr); err != nil {
 				f.Close()
-				return err
+				return "", err
 			}
 			done += int64(nr)
 			if now := time.Now(); now.Sub(lastReport) >= 500*time.Millisecond {
@@ -543,16 +648,16 @@ func downloadSingle(ctx context.Context, client *http.Client, opt Options) error
 		}
 		if rerr != nil {
 			f.Close()
-			return rerr
+			return "", rerr
 		}
 	}
 	if size > 0 && done != size {
 		f.Close()
-		return io.ErrUnexpectedEOF
+		return "", io.ErrUnexpectedEOF
 	}
 	opt.OnProgress(done, done, 0)
 	if err := f.Close(); err != nil {
-		return err
+		return "", err
 	}
-	return os.Rename(part, opt.Path)
+	return finish(part, opt.Path)
 }

@@ -3,9 +3,19 @@
 // The app listens only on this loopback address. See internal/api Guard for the checks.
 const API = "http://127.0.0.1:52880/api";
 
-async function catching() {
-  const { enabled = true } = await chrome.storage.local.get("enabled");
-  return enabled;
+// Small files gain nothing from the app, so they stay in the browser.
+const DEFAULT_MIN_MB = 5;
+
+// shouldCatch decides from the size the browser already knows (Content-Length).
+// Unknown size (-1 or 0) goes to the app: those are often big streamed files.
+function shouldCatch(totalBytes, minMB) {
+  if (!(totalBytes > 0)) return true;
+  return totalBytes >= minMB * 1024 * 1024;
+}
+
+async function catching(item) {
+  const { enabled = true, minMB = DEFAULT_MIN_MB } = await chrome.storage.local.get(["enabled", "minMB"]);
+  return enabled && shouldCatch(item.totalBytes ?? item.fileSize, minMB);
 }
 
 // Cookies let the app download files that need you to be logged in.
@@ -24,9 +34,12 @@ async function sendToApp(item) {
   const res = await fetch(API + "/add", {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-CSL": "1" },
-    body: JSON.stringify({ url, referrer: item.referrer || "", cookie: await cookieHeader(url) }),
+    // check: the app asks the server first and refuses web pages and errors, so we only
+    // cancel the browser's download when the app can really take it.
+    body: JSON.stringify({ url, referrer: item.referrer || "", cookie: await cookieHeader(url), check: true }),
   });
-  if (!res.ok) {
+  // 409: the app already has this link, so the browser's copy isn't needed.
+  if (!res.ok && res.status !== 409) {
     const data = await res.json().catch(() => ({}));
     throw new Error(data.error || res.statusText);
   }
@@ -35,7 +48,7 @@ async function sendToApp(item) {
 chrome.downloads.onCreated.addListener(async (item) => {
   const url = item.finalUrl || item.url;
   // blob:, data: and file: downloads only exist inside the browser; leave them alone.
-  if (!/^https?:/i.test(url) || !(await catching())) return;
+  if (!/^https?:/i.test(url) || !(await catching(item))) return;
   try {
     await sendToApp(item);
   } catch (e) {

@@ -2,10 +2,14 @@ package manager
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -198,6 +202,57 @@ func TestSettingsDefaultsSurviveOldFile(t *testing.T) {
 	s := m.Settings()
 	if s.Connections != 4 || s.SpeedLimitKB != 0 || s.Schedule || s.From != "01:00" {
 		t.Fatalf("got %+v", s)
+	}
+}
+
+func TestDuplicateRejected(t *testing.T) {
+	m, _ := newTestManager(t)
+	m.mu.Lock()
+	m.closed = true // don't start downloads; this test is only about the list
+	m.mu.Unlock()
+	if _, err := m.Add("https://x.example/a.zip", nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Add("https://x.example/a.zip", nil); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("second add: want ErrDuplicate, got %v", err)
+	}
+}
+
+func TestCheckRefusesWebPages(t *testing.T) {
+	m, _ := newTestManager(t)
+	page := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Write([]byte("<html>login</html>"))
+	}))
+	defer page.Close()
+	file := fileServer([]byte("data"))
+	defer file.Close()
+	if err := m.Check(context.Background(), page.URL+"/get.zip", nil); err == nil {
+		t.Error("a login page passed the check")
+	}
+	if err := m.Check(context.Background(), file.URL+"/f.bin", nil); err != nil {
+		t.Errorf("a real file failed the check: %v", err)
+	}
+}
+
+func TestRecreatesDeletedFolder(t *testing.T) {
+	m, dir := newTestManager(t)
+	srv := fileServer([]byte("hello"))
+	defer srv.Close()
+	os.RemoveAll(dir)
+	it, _ := m.Add(srv.URL+"/a.txt", nil)
+	got := waitFor(t, m, it.ID, Done)
+	if b, _ := os.ReadFile(got.Path); string(b) != "hello" {
+		t.Fatal("not downloaded into the recreated folder")
+	}
+}
+
+func TestDiskFullMessage(t *testing.T) {
+	for _, errno := range []syscall.Errno{112, 39} {
+		err := &os.PathError{Op: "write", Path: "x", Err: errno}
+		if got := friendly(err); !strings.Contains(got, "disk is full") {
+			t.Errorf("errno %d: %q", errno, got)
+		}
 	}
 }
 

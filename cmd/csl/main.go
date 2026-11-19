@@ -45,7 +45,7 @@ func main() {
 		}
 	}
 
-	err = engine.Download(ctx, client, engine.Options{
+	saved, err := engine.Download(ctx, client, engine.Options{
 		URL: rawURL, Path: *out, Connections: *n,
 		OnProgress: func(done, size, speed int64) {
 			pct := 0.0
@@ -53,7 +53,7 @@ func main() {
 				pct = float64(done) * 100 / float64(size)
 			}
 			// Fixed width so a shorter line fully overwrites the previous one.
-			fmt.Printf("\r%5.1f%%  %10s / %-10s  %10s/s", pct, human(done), human(size), human(speed))
+			fmt.Printf("\r%5.1f%%  %10s / %-10s  %10s/s", pct, engine.Human(done), engine.Human(size), engine.Human(speed))
 		},
 	})
 	fmt.Println()
@@ -65,21 +65,5 @@ func main() {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	fmt.Println("saved", *out)
-}
-
-func human(b int64) string {
-	if b < 0 {
-		return "?"
-	}
-	const unit = 1024
-	if b < unit {
-		return fmt.Sprintf("%d B", b)
-	}
-	div, exp := int64(unit), 0
-	for n := b / unit; n >= unit; n /= unit {
-		div *= unit
-		exp++
-	}
-	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+	fmt.Println("saved", saved)
 }

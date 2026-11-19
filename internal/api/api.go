@@ -62,6 +62,9 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			URL      string `json:"url"`
 			Referrer string `json:"referrer"`
 			Cookie   string `json:"cookie"`
+			// Check asks the server first, so the extension only cancels the browser's
+			// download when the app can really take it.
+			Check bool `json:"check"`
 		}
 		if !decode(w, r, &req) {
 			return
@@ -79,9 +82,15 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			}
 			header.Set("Cookie", req.Cookie)
 		}
+		if req.Check {
+			if err := m.Check(r.Context(), req.URL, header); err != nil {
+				fail(w, addStatus(err), err)
+				return
+			}
+		}
 		it, err := m.Add(req.URL, header)
 		if err != nil {
-			fail(w, http.StatusBadRequest, err)
+			fail(w, addStatus(err), err)
 			return
 		}
 		reply(w, it)
@@ -144,6 +153,14 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 		reply(w, m.Settings())
 	})
 	return mux
+}
+
+// addStatus is 409 for "already in the list" so the extension knows the app has it.
+func addStatus(err error) int {
+	if errors.Is(err, manager.ErrDuplicate) {
+		return http.StatusConflict
+	}
+	return http.StatusBadRequest
 }
 
 type idRequest struct {

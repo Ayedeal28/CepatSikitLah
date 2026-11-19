@@ -301,6 +301,9 @@ func (m *Manager) Add(link string, header http.Header) (Item, error) {
 	if len(link) > 8192 {
 		return Item{}, errors.New("link is too long")
 	}
+	if m.hasActive(link) {
+		return Item{}, ErrDuplicate
+	}
 	it := &Item{ID: newID(), URL: link, Status: Queued, Added: time.Now(), Size: -1, header: header}
 	switch {
 	case strings.HasPrefix(link, "magnet:"):
@@ -575,12 +578,32 @@ func friendly(err error) string {
 		return "The server didn't respond in time. Try again later."
 	case errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, syscall.ECONNRESET):
 		return "The connection kept dropping. Press resume to continue where it stopped."
+	case diskFull(err):
+		return "The disk is full. Free up some space, then press resume: nothing downloaded so far is lost."
 	case errors.Is(err, os.ErrPermission):
 		return "No permission to write to the download folder."
+	case errors.Is(err, engine.ErrNoSpace), errors.Is(err, engine.ErrWebPage), errors.Is(err, engine.ErrInsecureRedirect):
+		return capitalize(err.Error())
 	case errors.As(err, &uerr):
 		return uerr.Err.Error() // drop the `Get "https://...":` prefix, the link is already shown
 	}
 	return err.Error()
+}
+
+// diskFull matches "disk full" on Windows (ERROR_DISK_FULL, ERROR_HANDLE_DISK_FULL) and elsewhere.
+func diskFull(err error) bool {
+	var errno syscall.Errno
+	if !errors.As(err, &errno) {
+		return false
+	}
+	return errno == 112 || errno == 39 || errno == syscall.ENOSPC
+}
+
+func capitalize(s string) string {
+	if s == "" {
+		return s
+	}
+	return strings.ToUpper(s[:1]) + s[1:]
 }
 
 func (m *Manager) progress(it *Item, done, size, speed int64) {
@@ -591,13 +614,20 @@ func (m *Manager) progress(it *Item, done, size, speed int64) {
 
 func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 	m.mu.Lock()
-	path, header, conns := it.Path, it.header, m.settings.Connections
+	path, header, conns, dir := it.Path, it.header, m.settings.Connections, m.settings.Dir
 	m.mu.Unlock()
 
+	// The folder may have been deleted or be on a drive that was unplugged since it was chosen.
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("can't use the download folder %s: %w", dir, err)
+	}
 	if path == "" {
 		info, err := engine.Probe(ctx, m.client, it.URL, header)
 		if err != nil {
 			return err
+		}
+		if info.WebPage {
+			return engine.ErrWebPage
 		}
 		m.mu.Lock()
 		it.Name = info.Name
@@ -607,10 +637,51 @@ func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 		m.saveLocked()
 		m.mu.Unlock()
 	}
-	return engine.Download(ctx, m.client, engine.Options{
+	final, err := engine.Download(ctx, m.client, engine.Options{
 		URL: it.URL, Path: path, Connections: conns, Header: header, Limiter: m.limiter,
 		OnProgress: func(done, size, speed int64) { m.progress(it, done, size, speed) },
 	})
+	if err == nil && final != path {
+		m.mu.Lock()
+		it.Path, it.Name = final, filepath.Base(final)
+		m.mu.Unlock()
+	}
+	return err
+}
+
+var ErrDuplicate = errors.New("this link is already in your list")
+
+// Check makes sure a link is a downloadable file before the browser hands it over, so the
+// browser's own download is only cancelled when the app can really take it.
+func (m *Manager) Check(ctx context.Context, link string, header http.Header) error {
+	if m.hasActive(link) {
+		return ErrDuplicate
+	}
+	if strings.HasPrefix(link, "magnet:") {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	info, err := engine.Probe(ctx, m.client, link, header)
+	if err != nil {
+		return errors.New(friendly(err))
+	}
+	if info.WebPage && !strings.HasSuffix(strings.ToLower(link), ".torrent") {
+		return engine.ErrWebPage
+	}
+	return nil
+}
+
+// hasActive reports whether link is in the list and not finished.
+func (m *Manager) hasActive(link string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, it := range m.items {
+		if it.URL == link && it.Status != Done {
+			return true
+		}
+	}
+	return false
 }
 
 // freePathLocked picks a file name in the download folder that neither an existing file
@@ -648,13 +719,11 @@ func (m *Manager) pathTakenLocked(p string) bool {
 func (m *Manager) torrentClient() (*torrent.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.tc != nil && m.tcDir == m.settings.Dir {
-		return m.tc, nil
-	}
 	if m.tc != nil {
-		// shortcut: changing the download folder restarts the torrent client, which briefly
-		// interrupts running torrents (they retry). Fine for a rarely changed setting.
-		m.tc.Close()
+		// Never restart a live client: running torrents would hang. A new download folder
+		// applies to torrents after the app restarts.
+		// shortcut: per-torrent storage dirs would apply it at once; do that if users ask.
+		return m.tc, nil
 	}
 	completion, err := storage.NewBoltPieceCompletion(m.dataDir)
 	if err != nil {
@@ -720,7 +789,7 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 	files := t.Files()
 	m.mu.Lock()
 	it.Name = engine.SafeName(info.BestName())
-	it.Path = filepath.Join(m.settings.Dir, it.Name)
+	it.Path = filepath.Join(m.tcDir, it.Name) // where the torrent client really writes
 	if len(it.Files) != len(files) {
 		it.Files = make([]TorrentFile, len(files))
 		for i, f := range files {
@@ -738,7 +807,8 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 	for {
 		// Apply the ticked files: wanted ones download, unticked ones are left alone.
 		m.mu.Lock()
-		if it.filesVer != appliedVer {
+		changed := it.filesVer != appliedVer
+		if changed {
 			appliedVer = it.filesVer
 			skip := map[int]bool{}
 			for _, i := range it.Skip {
@@ -756,8 +826,15 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 			it.Size = size
 			last = selectedDone(files, skip)
 		}
-		skip := it.Skip
+		skip, dir := it.Skip, m.tcDir
 		m.mu.Unlock()
+
+		if changed {
+			if free, err := engine.FreeSpace(dir); err == nil && free < size-last+50<<20 {
+				return fmt.Errorf("%w: this torrent needs %s more but only %s is free",
+					engine.ErrNoSpace, engine.Human(size-last), engine.Human(free))
+			}
+		}
 
 		select {
 		case <-ctx.Done():

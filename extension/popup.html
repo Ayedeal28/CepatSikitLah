@@ -11,7 +11,12 @@
     <input type="checkbox" id="enabled">
     <span>Send downloads to the app</span>
   </label>
-  <p class="hint">When the app isn't running, your browser downloads as usual.</p>
+  <label class="size">
+    Only files bigger than
+    <input type="number" id="minMB" min="0" max="100000" step="1" aria-label="Minimum size in MB">
+    MB
+  </label>
+  <p class="hint">Smaller files, and everything when the app isn't running, download in your browser as usual. 0 sends every file.</p>
   <script src="popup.js"></script>
 </body>
 </html>
