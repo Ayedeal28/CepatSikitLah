@@ -144,12 +144,72 @@ func TestFriendlyErrors(t *testing.T) {
 	}
 }
 
+func TestScheduleWindow(t *testing.T) {
+	at := func(hm string) time.Time { tm, _ := time.Parse("15:04", hm); return tm }
+	night := Settings{Schedule: true, From: "23:00", To: "07:00"}
+	day := Settings{Schedule: true, From: "09:00", To: "17:00"}
+	for _, c := range []struct {
+		s    Settings
+		now  string
+		want bool
+	}{
+		{night, "23:30", true}, {night, "03:00", true}, {night, "07:00", false}, {night, "12:00", false},
+		{day, "09:00", true}, {day, "16:59", true}, {day, "17:00", false}, {day, "08:00", false},
+		{Settings{}, "12:00", true},
+	} {
+		if got := c.s.inWindow(at(c.now)); got != c.want {
+			t.Errorf("%s-%s at %s: got %v", c.s.From, c.s.To, c.now, got)
+		}
+	}
+}
+
+func TestScheduleHoldsAndReleases(t *testing.T) {
+	m, dir := newTestManager(t)
+	srv := fileServer(bytes.Repeat([]byte("z"), 1000))
+	defer srv.Close()
+	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.Local)
+	m.mu.Lock()
+	m.now = func() time.Time { return clock }
+	m.mu.Unlock()
+	if err := m.SetSettings(Settings{Dir: dir, Connections: 2, MaxActive: 2, Schedule: true, From: "01:00", To: "07:00"}); err != nil {
+		t.Fatal(err)
+	}
+	it, _ := m.Add(srv.URL+"/a.bin", nil)
+	time.Sleep(200 * time.Millisecond)
+	if got := m.List()[0].Status; got != Queued {
+		t.Fatalf("outside the window, status = %s, want queued", got)
+	}
+	m.mu.Lock()
+	clock = time.Date(2026, 1, 2, 2, 0, 0, 0, time.Local) // 02:00, inside
+	m.mu.Unlock()
+	m.checkSchedule()
+	waitFor(t, m, it.ID, Done)
+}
+
+func TestSettingsDefaultsSurviveOldFile(t *testing.T) {
+	dataDir := t.TempDir()
+	// A settings file from before the speed limit and schedule existed.
+	os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte(`{"dir":"C:\\x","connections":4,"maxActive":2}`), 0o644)
+	m, err := New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	s := m.Settings()
+	if s.Connections != 4 || s.SpeedLimitKB != 0 || s.Schedule || s.From != "01:00" {
+		t.Fatalf("got %+v", s)
+	}
+}
+
 func TestBadSettingsRejected(t *testing.T) {
 	m, _ := newTestManager(t)
 	for _, s := range []Settings{
 		{Dir: "relative/path", Connections: 8, MaxActive: 3},
 		{Dir: t.TempDir(), Connections: 0, MaxActive: 3},
 		{Dir: t.TempDir(), Connections: 8, MaxActive: 99},
+		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, SpeedLimitKB: -1},
+		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, Schedule: true, From: "25:00", To: "07:00"},
+		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, Schedule: true, From: "07:00", To: "07:00"},
 	} {
 		if err := m.SetSettings(s); err == nil {
 			t.Errorf("accepted %+v", s)

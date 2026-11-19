@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func testData(size int) []byte {
@@ -204,6 +206,24 @@ func TestSlowRangeGetsSplit(t *testing.T) {
 	}
 }
 
+func TestSpeedLimit(t *testing.T) {
+	data := testData(1 << 20)
+	srv := httptest.NewServer(serve(data))
+	defer srv.Close()
+	out := filepath.Join(t.TempDir(), "f.bin")
+	lim := rate.NewLimiter(512<<10, LimiterBurst) // 512 KiB/s
+	start := time.Now()
+	err := Download(context.Background(), srv.Client(), Options{URL: srv.URL, Path: out, Connections: 4, Limiter: lim})
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(t, out, data)
+	// 1 MiB at 512 KiB/s, minus the first burst: about 1.75s. Unlimited it's milliseconds.
+	if d := time.Since(start); d < 1500*time.Millisecond {
+		t.Fatalf("finished in %v; limit not applied", d)
+	}
+}
+
 func TestUnexpectedStatusFails(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "nope", http.StatusForbidden)
@@ -232,7 +252,7 @@ func TestProbeNameFromHeader(t *testing.T) {
 
 func TestSafeName(t *testing.T) {
 	for in, want := range map[string]string{
-		"movie.mp4":       "movie.mp4",
+		"movie.mp4":        "movie.mp4",
 		"../../etc/passwd": "_.._etc_passwd",
 		`C:\Windows\x.dll`: "C__Windows_x.dll",
 		"..":               "download",

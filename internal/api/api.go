@@ -20,9 +20,9 @@ const Addr = "127.0.0.1:52880"
 
 const maxJSON = 64 << 10
 
-// New returns the API routes. listenErr, if set, is shown in the window
-// (for example when the extension port is taken).
-func New(m *manager.Manager, listenErr func() string) *http.ServeMux {
+// New returns the API routes. status adds app-level fields to /api/list for the window
+// (for example a port error, an update notice, a copied link); it may be nil.
+func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /api/ping", func(w http.ResponseWriter, r *http.Request) {
@@ -30,7 +30,31 @@ func New(m *manager.Manager, listenErr func() string) *http.ServeMux {
 	})
 
 	mux.HandleFunc("GET /api/list", func(w http.ResponseWriter, r *http.Request) {
-		reply(w, map[string]any{"items": m.List(), "settings": m.Settings(), "listenError": listenErr()})
+		out := map[string]any{}
+		if status != nil {
+			out = status()
+		}
+		out["items"], out["settings"], out["waitingForSchedule"] = m.List(), m.Settings(), m.WaitingForSchedule()
+		reply(w, out)
+	})
+
+	mux.HandleFunc("POST /api/torrent-files", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID   string `json:"id"`
+			Skip []int  `json:"skip"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := m.SetTorrentFiles(req.ID, req.Skip); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, manager.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(w, status, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
 	})
 
 	mux.HandleFunc("POST /api/add", func(w http.ResponseWriter, r *http.Request) {

@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 // UserAgent is sent with every request. Go's default ("Go-http-client") is blocked by many servers.
@@ -26,7 +28,16 @@ const (
 	maxAttempts = 5
 	minSplit    = 1 << 20 // don't split a range when less than 2x this is left
 	bufSize     = 128 << 10
+	// LimiterBurst is the smallest burst a speed Limiter may have (one read).
+	LimiterBurst = bufSize
 )
+
+func wait(ctx context.Context, lim *rate.Limiter, n int) error {
+	if lim == nil || n == 0 {
+		return nil
+	}
+	return lim.WaitN(ctx, n)
+}
 
 // idleTimeout drops a connection that sends no data for this long, so it can be retried.
 var idleTimeout = 20 * time.Second
@@ -59,6 +70,9 @@ type Options struct {
 	Path        string // final file; <Path>.part and <Path>.state.json are used while running
 	Connections int
 	Header      http.Header // extra headers such as Cookie and Referer, may be nil
+	// Limiter caps speed in bytes/second, shared across downloads. Nil means unlimited.
+	// Its burst must be at least LimiterBurst.
+	Limiter *rate.Limiter
 	// OnProgress is called about twice a second, and once at the end.
 	OnProgress func(done, size, speed int64)
 }
@@ -398,6 +412,9 @@ func (j *job) fetchOnce(parent context.Context, c *chunk) (err error) {
 			if _, err := j.f.WriteAt(buf[:nr], pos); err != nil {
 				return err
 			}
+			if err := wait(ctx, j.opt.Limiter, nr); err != nil {
+				return err
+			}
 			pos += int64(nr)
 			// Count bytes only after they are written, so saved state never overclaims.
 			atomic.AddInt64(&c.Done, int64(nr))
@@ -508,6 +525,10 @@ func downloadSingle(ctx context.Context, client *http.Client, opt Options) error
 		nr, rerr := resp.Body.Read(buf)
 		if nr > 0 {
 			if _, err := f.Write(buf[:nr]); err != nil {
+				f.Close()
+				return err
+			}
+			if err := wait(ctx, opt.Limiter, nr); err != nil {
 				f.Close()
 				return err
 			}

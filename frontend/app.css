@@ -32,6 +32,7 @@
 }
 
 * { box-sizing: border-box; }
+[hidden] { display: none !important; } /* or .icon-btn's display would override it */
 html, body { height: 100%; margin: 0; }
 body {
   background: var(--bg);
@@ -90,6 +91,15 @@ header {
 
 #notice { margin: 10px 12px 0; padding: 8px 12px; border-radius: 8px; background: color-mix(in srgb, var(--error) 12%, transparent); color: var(--error); }
 
+.banner {
+  display: flex; align-items: center; gap: 10px;
+  margin: 10px 12px 0; padding: 6px 6px 6px 12px; border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+.banner > span:first-child { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.banner.muted { background: var(--line); color: var(--muted); padding: 8px 12px; }
+.link-text { color: var(--muted); }
+
 main { flex: 1; overflow-y: auto; }
 #list { list-style: none; margin: 0; padding: 4px 0; }
 #list li {
@@ -136,5 +146,19 @@ dialog small { display: block; color: var(--muted); font-weight: 400; margin-top
 dialog .row { display: flex; gap: 8px; }
 dialog .row button { margin-top: 6px; white-space: nowrap; }
 #r-name { word-break: break-all; color: var(--muted); }
+dialog label.check { display: flex; align-items: center; gap: 8px; margin-bottom: 6px; }
+dialog label.check input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
+.times { align-items: center; margin-bottom: 16px; color: var(--muted); }
+.times input { width: auto; }
+input[type=time] { border: 1px solid var(--line); background: var(--surface); border-radius: 8px; padding: 6px 8px; }
+#f-list { list-style: none; margin: 0 0 14px; padding: 0; max-height: 300px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; }
+#f-list li { display: flex; gap: 8px; align-items: center; padding: 6px 10px; border-bottom: 1px solid var(--line); }
+#f-list li:last-child { border-bottom: 0; }
+#f-list label { display: flex; gap: 8px; align-items: center; flex: 1; min-width: 0; margin: 0; font-weight: 400; cursor: pointer; }
+#f-list input { margin: 0; width: 16px; height: 16px; flex: none; accent-color: var(--accent); }
+#f-list .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#f-list .s { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; flex: none; }
+.hint { color: var(--muted); margin: -6px 0 10px; font-size: 12px; }
+button.linkish { border: 0; background: none; padding: 0; color: var(--accent); cursor: pointer; font-size: 12px; }
 .buttons { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
 .error { color: var(--error); margin: 0 0 12px; }

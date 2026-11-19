@@ -3,6 +3,7 @@
 const $ = (s) => document.querySelector(s);
 let settings = null;
 let lastList = [];
+let waitingForSchedule = false;
 const rows = new Map(); // id -> <li>
 
 async function api(path, body) {
@@ -63,7 +64,8 @@ function metaText(it) {
   switch (it.status) {
     case "done": return size(it.size) + " · done";
     case "error": return "Error: " + it.error;
-    case "queued": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") + "waiting";
+    case "queued": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") +
+      (waitingForSchedule ? "waiting for schedule" : "waiting");
     case "paused": return (known ? size(it.done) + " / " + size(it.size) + " · " : "") + "paused";
     default:
       if (!known) return size(it.done) + " · " + size(it.speed) + "/s";
@@ -80,6 +82,7 @@ function makeRow(id) {
     act(() => api(running ? "/api/pause" : "/api/resume", { id }));
   };
   li.querySelector(".open").onclick = () => act(() => api("/api/open", { id }));
+  li.querySelector(".files").onclick = () => openFiles(id);
   li.querySelector(".remove").onclick = () => askRemove(id);
   return li;
 }
@@ -100,6 +103,7 @@ function render(items) {
     li.querySelector(".meta").textContent = metaText(it);
     const pct = it.status === "done" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
     li.querySelector(".fill").style.width = pct + "%";
+    li.querySelector(".files").hidden = !(it.files && it.files.length > 1);
     const running = it.status === "downloading" || it.status === "queued";
     const t = li.querySelector(".toggle");
     t.classList.toggle("play", !running);
@@ -125,8 +129,21 @@ async function refresh() {
   try {
     const data = await api("/api/list");
     settings = data.settings;
+    waitingForSchedule = data.waitingForSchedule;
     render(data.items || []);
     if (data.listenError) notice(data.listenError, true);
+
+    $("#clip").hidden = !data.clipboard;
+    if (data.clipboard) {
+      $("#clip-link").textContent = data.clipboard;
+      $("#clip").dataset.link = data.clipboard;
+    }
+    $("#update").hidden = !data.update;
+    if (data.update) $("#update-text").textContent = `Version ${data.update.version} is available.`;
+    $("#sched").hidden = !waitingForSchedule;
+    if (waitingForSchedule) {
+      $("#sched").textContent = `Schedule is on: downloads run between ${settings.from} and ${settings.to}.`;
+    }
   } catch (e) {
     notice(e.message, true);
   } finally {
@@ -191,12 +208,85 @@ function askRemove(id) {
   d.showModal();
 }
 
+// --- copied link and update banners ---
+$("#clip-yes").onclick = async () => {
+  const link = $("#clip").dataset.link;
+  $("#clip").hidden = true;
+  await api("/api/clipboard-dismiss", {}).catch(() => {});
+  await addLink(link);
+};
+$("#clip-no").onclick = () => {
+  $("#clip").hidden = true;
+  act(() => api("/api/clipboard-dismiss", {}));
+};
+$("#update-get").onclick = () => act(() => api("/api/open-update", {}));
+
+// --- torrent files ---
+function openFiles(id) {
+  const it = lastList.find((x) => x.id === id);
+  if (!it || !it.files) return;
+  const skip = new Set(it.skip || []);
+  const list = $("#f-list");
+  list.replaceChildren();
+  it.files.forEach((f, i) => {
+    const li = document.createElement("li");
+    const label = document.createElement("label");
+    const box = document.createElement("input");
+    box.type = "checkbox";
+    box.checked = !skip.has(i);
+    box.dataset.size = f.size;
+    box.onchange = updateFilesTotal;
+    const p = document.createElement("span");
+    p.className = "p";
+    p.textContent = f.path; // textContent: torrent file names are untrusted
+    p.title = f.path;
+    const s = document.createElement("span");
+    s.className = "s";
+    s.textContent = size(f.size);
+    label.append(box, p, s);
+    li.append(label);
+    list.append(li);
+  });
+  updateFilesTotal();
+  $("#f-error").hidden = true;
+  $("#f-save").onclick = async (e) => {
+    e.preventDefault();
+    const skipNow = [...list.querySelectorAll("input")].flatMap((b, i) => (b.checked ? [] : [i]));
+    try {
+      await api("/api/torrent-files", { id, skip: skipNow });
+      $("#files").close();
+      refresh();
+    } catch (err) {
+      $("#f-error").textContent = err.message;
+      $("#f-error").hidden = false;
+    }
+  };
+  $("#files").showModal();
+}
+function updateFilesTotal() {
+  const boxes = [...$("#f-list").querySelectorAll("input")];
+  const picked = boxes.filter((b) => b.checked);
+  const total = picked.reduce((s, b) => s + Number(b.dataset.size), 0);
+  $("#f-total").textContent = `${picked.length} of ${boxes.length} files, ${size(total)}`;
+}
+$("#f-all").onclick = () => { $("#f-list").querySelectorAll("input").forEach((b) => (b.checked = true)); updateFilesTotal(); };
+$("#f-none").onclick = () => { $("#f-list").querySelectorAll("input").forEach((b) => (b.checked = false)); updateFilesTotal(); };
+
 // --- settings ---
+function syncSchedInputs() {
+  $("#s-from").disabled = $("#s-to").disabled = !$("#s-sched").checked;
+}
+$("#s-sched").onchange = syncSchedInputs;
 $("#open-settings").onclick = () => {
   if (!settings) return;
   $("#s-dir").value = settings.dir;
   $("#s-conn").value = settings.connections;
   $("#s-max").value = settings.maxActive;
+  $("#s-limit").value = settings.speedLimitKB;
+  $("#s-sched").checked = settings.schedule;
+  $("#s-from").value = settings.from;
+  $("#s-to").value = settings.to;
+  syncSchedInputs();
   $("#s-error").hidden = true;
   $("#settings").showModal();
 };
@@ -221,6 +311,10 @@ $("#s-save").onclick = async (e) => {
       dir: $("#s-dir").value.trim(),
       connections: Number($("#s-conn").value),
       maxActive: Number($("#s-max").value),
+      speedLimitKB: Number($("#s-limit").value),
+      schedule: $("#s-sched").checked,
+      from: $("#s-from").value || settings.from,
+      to: $("#s-to").value || settings.to,
     });
     $("#settings").close();
   } catch (err) {

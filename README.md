@@ -1,4 +1,4 @@
-# CepatSikitLah
+# CepatSikitLah Downloader
 
 A lite, fast, open-source download manager. "Cepat sikit lah!" is Malaysian slang for "hurry up a bit!"
 
@@ -11,14 +11,23 @@ browser extension, clicking a download in your browser sends it to the app autom
   connection finishes early it takes over half of the slowest remaining part, so the end of a
   download doesn't crawl.
 - **Pause and resume:** even after closing the app or a crash. Stalled connections are retried.
-- **Torrents and magnet links** in the same list as normal downloads.
-- **Queue:** choose how many downloads run at once.
+- **Torrents and magnet links** in the same list as normal downloads. Untick the files you
+  don't want.
+- **Runs in the tray:** closing the window keeps downloading. Use *Quit* in the tray menu to exit.
+- **Queue, speed limit and schedule:** choose how many downloads run at once, cap the total
+  speed, or only download at night.
+- **Catches copied links:** copy a link to a file or a magnet link and the app offers to download it.
 - **Browser extension** for Chrome, Edge and Firefox.
 - **Never overwrites your files:** a name that's taken becomes `file (1).zip`.
 
 ## Install the app (Windows)
 
-Build it yourself (needs [Go](https://go.dev/dl/) 1.27+ and `make`; no C compiler needed):
+Download `CepatSikitLah.exe` from the
+[latest release](https://github.com/Ayedeal28/CepatSikitLah/releases/latest) and run it. It
+needs the Microsoft Edge WebView2 runtime, which comes with Windows 10 and 11. The app tells you
+when a newer version is out.
+
+Or build it yourself (needs [Go](https://go.dev/dl/) 1.27+ and `make`; no C compiler needed):
 
 ```bash
 make
@@ -27,20 +36,27 @@ make
 Without `make`, run the same command it does:
 `go build -tags desktop,production -ldflags "-H windowsgui -s -w" -o CepatSikitLah.exe .`
 
-Then run `CepatSikitLah.exe`. It needs the Microsoft Edge WebView2 runtime, which comes with
-Windows 10 and 11.
-
 ## Install the browser extension
 
-The extension isn't in the browser stores yet, so load it from the `extension` folder:
+The extension isn't in the browser stores yet. Download `CepatSikitLah-extension.zip` from the
+latest release and unzip it (or use the `extension` folder of this repo), then:
 
 - **Chrome / Edge:** open `chrome://extensions` (or `edge://extensions`), turn on
-  *Developer mode*, click *Load unpacked*, and pick the `extension` folder.
+  *Developer mode*, click *Load unpacked*, and pick the folder.
 - **Firefox:** open `about:debugging#/runtime/this-firefox`, click *Load Temporary Add-on*, and
-  pick `extension/manifest.json`. (Temporary add-ons are removed when Firefox restarts.)
+  pick `manifest.json`. (Temporary add-ons are removed when Firefox restarts.)
 
 Click the extension icon to check that it says *Connected to the app*. When the app isn't
 running, your browser just downloads as usual.
+
+## Using it
+
+- **Paste** a link or magnet into the top box and press *Download*, or **drag** a link or
+  `.torrent` file onto the window.
+- Each row has **pause/resume**, **show in folder** and **remove** (keep or delete the file).
+  Torrents with several files also have **choose files**.
+- **Settings** (gear icon): download folder, connections per download, downloads at once,
+  speed limit (KB/s, 0 = none) and an optional download schedule.
 
 ## Command-line version
 
@@ -67,26 +83,49 @@ command again to resume.
 - Cookies the extension sends (so logged-in downloads work) stay in memory and are never
   written to disk. Because of that, a download that needs a login can't resume after the app
   restarts; start it again from the browser.
-- The extension needs access to all sites only to read the cookies for the file you're
-  downloading. It sends them nowhere but the app on your own computer.
+- The update check only shows a link to this repo's releases page. Nothing is downloaded or
+  installed automatically.
+- See [PRIVACY.md](PRIVACY.md).
 
 ## Known limits
 
 - Downloads from forms that send data (POST) can't be re-requested by the app. Turn off
   *Send downloads to the app* in the extension for those.
 - Torrents stop sharing when they finish downloading.
-- Closing the window stops downloads; they continue next time you open the app.
+- Windows only for now (macOS and Linux builds need a C compiler for the window library).
+
+## Making a release
+
+Tag a version and push the tag. GitHub builds the app, the CLI and the extension zip and
+publishes them on the Releases page:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+## Publishing the extension to the stores
+
+The release zip is what the stores want. You need your own developer account:
+[Chrome Web Store](https://chrome.google.com/webstore/devconsole) (one-time US$5 fee),
+[Edge Add-ons](https://partner.microsoft.com/dashboard/microsoftedge) (free) and
+[Firefox Add-ons](https://addons.mozilla.org/developers/) (free). The listing needs the 128px
+icon (`extension/icons/icon128.png`), a screenshot, and a privacy policy link: use
+[PRIVACY.md](PRIVACY.md). Explain the *all sites* permission as "reads the cookies of the file
+you download so logged-in downloads work; they're sent only to the app on your computer".
 
 ## Project layout
 
 ```
-main.go            desktop app (window + loopback API for the extension)
+main.go            desktop app (window, tray, clipboard, update check, loopback API)
 frontend/          the window's HTML, CSS and JS
 internal/engine    multi-connection HTTP downloader
-internal/manager   queue, persistence, torrents
+internal/manager   queue, persistence, speed limit, schedule, torrents
 internal/api       JSON API and its security checks
 cmd/csl            command-line version
 extension/         browser extension
+build/             icons; `make icons` redraws them
+.github/workflows  tests on every push, releases on tags
 ```
 
 ## Contributing

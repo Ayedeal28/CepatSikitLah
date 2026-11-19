@@ -15,7 +15,7 @@ func TestGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	h := Guard(New(m, func() string { return "" }))
+	h := Guard(New(m, nil))
 
 	cases := []struct {
 		name, host, origin string
@@ -53,7 +53,7 @@ func TestAddValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer m.Close()
-	h := New(m, func() string { return "" })
+	h := New(m, nil)
 	for _, body := range []string{
 		`{"url":"file:///etc/passwd"}`,
 		`{"url":"https://x.example/a","cookie":"a=b\r\nX-Evil: 1"}`,

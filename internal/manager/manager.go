@@ -27,6 +27,7 @@ import (
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
 	"github.com/anacrolix/torrent/storage"
+	"golang.org/x/time/rate"
 )
 
 type Status string
@@ -58,17 +59,30 @@ type Item struct {
 	Done    int64     `json:"done"`
 	Speed   int64     `json:"speed"`
 	Added   time.Time `json:"added"`
+	// Torrents only: the files inside, and indexes of the ones the user unticked.
+	Files []TorrentFile `json:"files,omitempty"`
+	Skip  []int         `json:"skip,omitempty"`
 
-	header http.Header // Cookie/Referer from the browser: kept in memory only, never written to disk
-	cancel context.CancelFunc
-	done   chan struct{} // closed when the running download has fully stopped
+	header   http.Header // Cookie/Referer from the browser: kept in memory only, never written to disk
+	cancel   context.CancelFunc
+	done     chan struct{} // closed when the running download has fully stopped
+	filesVer int           // bumped when Skip changes, so a running torrent re-applies it
+}
+
+type TorrentFile struct {
+	Path string `json:"path"`
+	Size int64  `json:"size"`
 }
 
 // Settings the user can change.
 type Settings struct {
-	Dir         string `json:"dir"`
-	Connections int    `json:"connections"` // per HTTP download
-	MaxActive   int    `json:"maxActive"`   // downloads running at once
+	Dir          string `json:"dir"`
+	Connections  int    `json:"connections"`  // per HTTP download
+	MaxActive    int    `json:"maxActive"`    // downloads running at once
+	SpeedLimitKB int64  `json:"speedLimitKB"` // total, in KiB/s; 0 = unlimited
+	Schedule     bool   `json:"schedule"`     // only download between From and To
+	From         string `json:"from"`         // "HH:MM", local time
+	To           string `json:"to"`
 }
 
 func (s *Settings) validate() error {
@@ -78,10 +92,49 @@ func (s *Settings) validate() error {
 	if s.MaxActive < 1 || s.MaxActive > 10 {
 		return errors.New("downloads at once must be 1 to 10")
 	}
+	if s.SpeedLimitKB < 0 || s.SpeedLimitKB > 10_000_000 {
+		return errors.New("speed limit must be 0 (no limit) to 10000000 KB/s")
+	}
+	if s.Schedule {
+		from, err1 := time.Parse("15:04", s.From)
+		to, err2 := time.Parse("15:04", s.To)
+		if err1 != nil || err2 != nil {
+			return errors.New("schedule times must look like 01:30")
+		}
+		if from.Equal(to) {
+			return errors.New("schedule start and end can't be the same time")
+		}
+	}
 	if !filepath.IsAbs(s.Dir) {
 		return errors.New("download folder must be a full path")
 	}
 	return os.MkdirAll(s.Dir, 0o755)
+}
+
+// inWindow reports whether now is inside the schedule. Windows past midnight (23:00-07:00) work.
+func (s *Settings) inWindow(now time.Time) bool {
+	if !s.Schedule {
+		return true
+	}
+	from, _ := time.Parse("15:04", s.From)
+	to, _ := time.Parse("15:04", s.To)
+	cur := now.Hour()*60 + now.Minute()
+	f, t := from.Hour()*60+from.Minute(), to.Hour()*60+to.Minute()
+	if f < t {
+		return cur >= f && cur < t
+	}
+	return cur >= f || cur < t
+}
+
+// limiterBurst is big enough for one engine read and for the torrent client's requests.
+const limiterBurst = 256 << 10
+
+func (m *Manager) applyLimitLocked() {
+	if m.settings.SpeedLimitKB == 0 {
+		m.limiter.SetLimit(rate.Inf)
+	} else {
+		m.limiter.SetLimit(rate.Limit(m.settings.SpeedLimitKB * 1024))
+	}
 }
 
 // Manager owns the list. All methods are safe to call from any goroutine.
@@ -93,8 +146,11 @@ type Manager struct {
 	settings Settings
 	tc       *torrent.Client // started on first torrent
 	tcDir    string          // folder tc was started with
+	limiter  *rate.Limiter   // shared by every download, HTTP and torrent
 	wg       sync.WaitGroup
 	closed   bool
+	stop     chan struct{} // ends the schedule watcher
+	now      func() time.Time
 }
 
 // New loads the list and settings from dataDir and resumes unfinished downloads.
@@ -106,7 +162,10 @@ func New(dataDir string) (*Manager, error) {
 	m := &Manager{
 		dataDir:  dataDir,
 		client:   engine.NewClient(),
-		settings: Settings{Dir: filepath.Join(home, "Downloads"), Connections: 8, MaxActive: 3},
+		settings: Settings{Dir: filepath.Join(home, "Downloads"), Connections: 8, MaxActive: 3, From: "01:00", To: "07:00"},
+		limiter:  rate.NewLimiter(rate.Inf, limiterBurst),
+		stop:     make(chan struct{}),
+		now:      time.Now,
 	}
 	if err := readJSON(filepath.Join(dataDir, "settings.json"), &m.settings); err != nil {
 		return nil, err
@@ -121,9 +180,52 @@ func New(dataDir string) (*Manager, error) {
 		it.Speed = 0
 	}
 	m.mu.Lock()
+	m.applyLimitLocked()
 	m.schedule()
 	m.mu.Unlock()
+	go m.watchSchedule()
 	return m, nil
+}
+
+// watchSchedule starts queued downloads when the time window opens and stops them when it closes.
+func (m *Manager) watchSchedule() {
+	t := time.NewTicker(15 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-t.C:
+			m.checkSchedule()
+		}
+	}
+}
+
+func (m *Manager) checkSchedule() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.checkScheduleLocked()
+}
+
+func (m *Manager) checkScheduleLocked() {
+	if m.settings.inWindow(m.now()) {
+		m.schedule()
+		return
+	}
+	for _, it := range m.items {
+		if it.Status == Running && it.cancel != nil {
+			it.Status, it.Speed = Queued, 0 // back in line for the next window
+			it.cancel()
+		}
+	}
+	m.saveLocked()
+}
+
+// WaitingForSchedule is true when downloads are held until the schedule window opens.
+func (m *Manager) WaitingForSchedule() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return !m.settings.inWindow(m.now())
 }
 
 func readJSON(p string, v any) error {
@@ -188,7 +290,8 @@ func (m *Manager) SetSettings(s Settings) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.settings = s
-	m.schedule()
+	m.applyLimitLocked()
+	m.checkScheduleLocked()
 	return writeJSON(filepath.Join(m.dataDir, "settings.json"), s)
 }
 
@@ -399,7 +502,7 @@ func (m *Manager) Path(id string) (string, error) {
 
 // schedule starts queued items while there's room. Caller holds m.mu.
 func (m *Manager) schedule() {
-	if m.closed {
+	if m.closed || !m.settings.inWindow(m.now()) {
 		return
 	}
 	active := 0
@@ -505,7 +608,7 @@ func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 		m.mu.Unlock()
 	}
 	return engine.Download(ctx, m.client, engine.Options{
-		URL: it.URL, Path: path, Connections: conns, Header: header,
+		URL: it.URL, Path: path, Connections: conns, Header: header, Limiter: m.limiter,
 		OnProgress: func(done, size, speed int64) { m.progress(it, done, size, speed) },
 	})
 }
@@ -559,6 +662,7 @@ func (m *Manager) torrentClient() (*torrent.Client, error) {
 	}
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.ListenPort = 0 // any free port, so a second torrent app doesn't block us
+	cfg.DownloadRateLimiter = m.limiter
 	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
 		ClientBaseDir:   m.settings.Dir,
 		PieceCompletion: completion,
@@ -613,37 +717,120 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 	case <-t.GotInfo():
 	}
 	info := t.Info()
+	files := t.Files()
 	m.mu.Lock()
 	it.Name = engine.SafeName(info.BestName())
 	it.Path = filepath.Join(m.settings.Dir, it.Name)
-	it.Size = t.Length()
+	if len(it.Files) != len(files) {
+		it.Files = make([]TorrentFile, len(files))
+		for i, f := range files {
+			it.Files[i] = TorrentFile{Path: f.DisplayPath(), Size: f.Length()}
+		}
+	}
 	m.saveLocked()
 	m.mu.Unlock()
 
-	t.DownloadAll()
 	tick := time.NewTicker(time.Second)
 	defer tick.Stop()
-	last := t.BytesCompleted()
+	appliedVer := -1
+	var size, last int64
 	var speed float64
 	for {
+		// Apply the ticked files: wanted ones download, unticked ones are left alone.
+		m.mu.Lock()
+		if it.filesVer != appliedVer {
+			appliedVer = it.filesVer
+			skip := map[int]bool{}
+			for _, i := range it.Skip {
+				skip[i] = true
+			}
+			size = 0
+			for i, f := range files {
+				if skip[i] {
+					f.SetPriority(torrent.PiecePriorityNone)
+				} else {
+					f.Download()
+					size += f.Length()
+				}
+			}
+			it.Size = size
+			last = selectedDone(files, skip)
+		}
+		skip := it.Skip
+		m.mu.Unlock()
+
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-tick.C:
-			done := t.BytesCompleted()
-			speed = 0.7*speed + 0.3*float64(done-last)
-			last = done
-			m.progress(it, done, it.Size, int64(speed))
-			if done >= it.Size {
-				return nil
-			}
+		}
+		skipSet := map[int]bool{}
+		for _, i := range skip {
+			skipSet[i] = true
+		}
+		done := selectedDone(files, skipSet)
+		speed = 0.7*speed + 0.3*float64(done-last)
+		last = done
+		m.progress(it, done, size, int64(speed))
+		if done >= size {
+			return nil
 		}
 	}
+}
+
+func selectedDone(files []*torrent.File, skip map[int]bool) int64 {
+	var n int64
+	for i, f := range files {
+		if !skip[i] {
+			n += f.BytesCompleted()
+		}
+	}
+	return n
+}
+
+// SetTorrentFiles chooses which files of a torrent to download; skip lists the unticked ones.
+func (m *Manager) SetTorrentFiles(id string, skip []int) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it := m.find(id)
+	if it == nil {
+		return ErrNotFound
+	}
+	if it.Kind != KindTorrent || len(it.Files) == 0 {
+		return errors.New("file list isn't known yet")
+	}
+	seen := map[int]bool{}
+	for _, i := range skip {
+		if i < 0 || i >= len(it.Files) || seen[i] {
+			return errors.New("bad file number")
+		}
+		seen[i] = true
+	}
+	if len(seen) == len(it.Files) {
+		return errors.New("tick at least one file")
+	}
+	newlyTicked := false
+	for _, i := range it.Skip {
+		if !seen[i] {
+			newlyTicked = true
+		}
+	}
+	it.Skip = append([]int(nil), skip...)
+	it.filesVer++
+	if it.Status == Done && newlyTicked {
+		it.Status = Queued // finished, but now there are more files to get
+	}
+	m.saveLocked()
+	m.schedule()
+	return nil
 }
 
 // Close stops all downloads (they resume on next start) and saves everything.
 func (m *Manager) Close() {
 	m.mu.Lock()
+	if !m.closed {
+		close(m.stop)
+	}
 	m.closed = true
 	for _, it := range m.items {
 		if it.cancel != nil {
