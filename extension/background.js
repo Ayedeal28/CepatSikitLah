@@ -18,8 +18,8 @@ async function catching(item) {
   return enabled && shouldCatch(item.totalBytes ?? item.fileSize, minMB);
 }
 
-// Cookies let the app download files that need you to be logged in.
-// They go only to the app on this computer, and the app keeps them in memory only.
+// Cookies let the app download files that need you to be logged in. They go only to the
+// app on this computer, which keeps them encrypted until that download finishes.
 async function cookieHeader(url) {
   try {
     const cookies = await chrome.cookies.getAll({ url });
@@ -65,3 +65,44 @@ chrome.downloads.onCreated.addListener(async (item) => {
     // Already finished (tiny file): the app has its own copy, nothing to undo.
   }
 });
+
+// Right-click "Download with CepatSikitLah", like IDM's menu: on a link, a video or audio
+// element, or the page itself (a YouTube page: the app downloads its video with yt-dlp).
+const MENU = "csl-download";
+chrome.runtime.onInstalled.addListener(() => {
+  chrome.contextMenus.create({
+    id: MENU,
+    title: "Download with CepatSikitLah",
+    contexts: ["link", "video", "audio", "page"],
+  });
+});
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId !== MENU || tab?.incognito) return;
+  const url = info.linkUrl || info.srcUrl || info.pageUrl;
+  if (!/^https?:/i.test(url || "")) return flash("✕", "Only http(s) links can be sent to the app");
+  try {
+    const res = await fetch(API + "/add", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-CSL": "1" },
+      body: JSON.stringify({ url, referrer: info.pageUrl || "", cookie: await cookieHeader(url) }),
+    });
+    if (!res.ok && res.status !== 409) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error(data.error || res.statusText);
+    }
+    flash("✓", "Sent to CepatSikitLah");
+  } catch (e) {
+    flash("!", "CepatSikitLah: " + (e.message.includes("fetch") ? "the app isn't running" : e.message));
+  }
+});
+
+// flash shows a short result on the extension's toolbar icon.
+function flash(text, title) {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setTitle({ title });
+  setTimeout(() => {
+    chrome.action.setBadgeText({ text: "" });
+    chrome.action.setTitle({ title: "CepatSikitLah Downloader" });
+  }, 4000);
+}

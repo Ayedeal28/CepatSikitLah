@@ -1,6 +1,6 @@
 //go:build !windows
 
-// Package sysstat reads whole-PC numbers for the window's graphs.
+// Package sysstat reads computer-wide numbers (internet use from all apps) for the window's graphs.
 package sysstat
 
 import "errors"

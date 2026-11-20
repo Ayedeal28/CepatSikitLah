@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -25,6 +27,7 @@ import (
 	"time"
 
 	"github.com/Ayedeal28/CepatSikitLah/internal/engine"
+	"github.com/Ayedeal28/CepatSikitLah/internal/video"
 	alog "github.com/anacrolix/log"
 	"github.com/anacrolix/torrent"
 	"github.com/anacrolix/torrent/metainfo"
@@ -40,11 +43,14 @@ const (
 	Paused  Status = "paused"
 	Done    Status = "done"
 	Failed  Status = "error"
+	Seeding Status = "seeding" // finished torrent still sharing with others (see SeedRatio)
+	Pending Status = "pending" // just added, waiting for the user to confirm in the download dialog
 )
 
 const (
 	KindHTTP    = "http"
 	KindTorrent = "torrent"
+	KindVideo   = "video" // a page on a video site (YouTube...), downloaded with yt-dlp
 )
 
 // Item is one entry in the download list.
@@ -65,8 +71,19 @@ type Item struct {
 	Files []TorrentFile `json:"files,omitempty"`
 	Skip  []int         `json:"skip,omitempty"`
 	Hash  string        `json:"hash,omitempty"` // torrent info hash, to spot the same torrent added twice
+	// Auth is the browser's Cookie/Referer for this link, encrypted with Windows DPAPI, so a
+	// download that needs a login can resume after a restart. Deleted when it finishes.
+	Auth string `json:"auth,omitempty"`
+	// Torrents: the folder its files live in (fixed once chosen) and bytes shared while seeding.
+	Dir      string `json:"dir,omitempty"`
+	Uploaded int64  `json:"uploaded,omitempty"`
+	// Chosen in the download dialog: a speed cap for just this download, and the SHA-256 the
+	// finished file must match (from the website), so corruption or tampering is caught.
+	LimitKB int64  `json:"limitKB,omitempty"`
+	SHA256  string `json:"sha256,omitempty"`
+	Note    string `json:"note,omitempty"` // what it's doing right now besides downloading ("Scanning...")
 
-	header   http.Header // Cookie/Referer from the browser: kept in memory only, never written to disk
+	header   http.Header // Cookie/Referer from the browser; on disk only encrypted (Auth)
 	cancel   context.CancelFunc
 	done     chan struct{} // closed when the running download has fully stopped
 	running  bool          // a run goroutine exists; a new one must not start until it ends
@@ -97,6 +114,17 @@ type Settings struct {
 	Days         []int  `json:"days"`       // schedule weekdays, 0 = Sunday; empty = every day
 	Categories   bool   `json:"categories"` // sort into Video, Music, ... subfolders
 	Proxy        string `json:"proxy"`      // "" = system proxy, "none", or a proxy URL
+	// SeedRatio keeps a finished torrent sharing until it uploaded this many times its size.
+	// 0 = stop sharing as soon as it's downloaded.
+	SeedRatio float64 `json:"seedRatio"`
+	// ResumeOnStart continues unfinished downloads when the app opens. Off: they wait
+	// (paused) until you press Start. Downloads waiting for the schedule always keep waiting.
+	ResumeOnStart bool `json:"resumeOnStart"`
+	// The "skip" names make the safe choice the default for old settings files too:
+	// a missing key means the download dialog shows and Defender scans.
+	SkipAddDialog bool   `json:"skipAddDialog"` // add straight away, no download dialog
+	SkipScan      bool   `json:"skipScan"`      // don't scan finished downloads with Defender
+	YtDlp         string `json:"ytdlp"`         // yt-dlp.exe for video sites; "" = find it
 }
 
 func (s *Settings) validate() error {
@@ -105,6 +133,9 @@ func (s *Settings) validate() error {
 	}
 	if s.MaxActive < 1 || s.MaxActive > 10 {
 		return errors.New("downloads at once must be 1 to 10")
+	}
+	if s.SeedRatio < 0 || s.SeedRatio > 100 || s.SeedRatio != s.SeedRatio {
+		return errors.New("share ratio must be 0 to 100")
 	}
 	if s.SpeedLimitKB < 0 || s.SpeedLimitKB > 10_000_000 {
 		return errors.New("speed limit must be 0 (no limit) to 10000000 KB/s")
@@ -206,9 +237,9 @@ type Manager struct {
 	mu       sync.Mutex
 	items    []*Item
 	settings Settings
-	tc       *torrent.Client // started on first torrent
-	tcDir    string          // folder tc was started with
-	limiter  *rate.Limiter   // shared by every download, HTTP and torrent
+	tc       *torrent.Client         // started on first torrent
+	pc       storage.PieceCompletion // which torrent pieces are verified; shared by all torrents
+	limiter  *rate.Limiter           // shared by every download, HTTP and torrent
 	wg       sync.WaitGroup
 	closed   bool
 	stop     chan struct{} // ends the schedule watcher
@@ -221,6 +252,9 @@ type Manager struct {
 	OnFinished func(Item)
 	// OnPower carries out "sleep" or "shutdown". Nil disables the feature.
 	OnPower func(action string) error
+	// OnPending is called (in its own goroutine) when a download waits for the user's OK,
+	// so the app can bring its window forward.
+	OnPending func(Item)
 }
 
 // powerDelay is the countdown before sleep/shutdown, so the user can cancel.
@@ -253,10 +287,23 @@ func New(dataDir string) (*Manager, error) {
 	}
 	m.client = client
 	for _, it := range m.items {
-		if it.Status == Running {
-			it.Status = Queued // was running when the app closed: pick it up again
+		if it.Status == Running || it.Status == Queued {
+			switch {
+			case m.settings.ResumeOnStart || m.settings.Schedule:
+				it.Status = Queued // continue now, or when the schedule window opens
+			default:
+				it.Status = Paused // nothing starts by itself: the user presses Start
+			}
 		}
 		it.Speed = 0
+		if it.Auth != "" {
+			if h, err := openHeader(it.Auth); err == nil {
+				it.header = h
+			} else {
+				log.Printf("download %s: saved login can't be read (%v); it will download without it", it.ID, err)
+				it.Auth = ""
+			}
+		}
 	}
 	m.mu.Lock()
 	m.applyLimitLocked()
@@ -294,6 +341,10 @@ func (m *Manager) checkScheduleLocked() {
 	for _, it := range m.items {
 		if it.Status == Running && it.cancel != nil {
 			it.Status, it.Speed = Queued, 0 // back in line for the next window
+			it.cancel()
+		}
+		if it.Status == Seeding && it.cancel != nil {
+			it.Status, it.Speed = Done, 0 // sharing uses the connection too: stop it outside the window
 			it.cancel()
 		}
 	}
@@ -349,7 +400,7 @@ func (m *Manager) List() []Item {
 	out := make([]Item, 0, len(m.items))
 	for i := len(m.items) - 1; i >= 0; i-- {
 		it := *m.items[i]
-		it.Torrent = nil
+		it.Torrent, it.Auth = nil, "" // big, or secret: the window needs neither
 		out = append(out, it)
 	}
 	return out
@@ -382,8 +433,19 @@ func (m *Manager) SetSettings(s Settings) error {
 	return writeJSON(filepath.Join(m.dataDir, "settings.json"), s)
 }
 
-// Add queues a link: http(s) or magnet. header may carry Cookie and Referer.
+// Add queues a link straight away: http(s), magnet, or a video page. header may carry
+// Cookie and Referer.
 func (m *Manager) Add(link string, header http.Header) (Item, error) {
+	return m.add(link, header, false)
+}
+
+// Ask adds a link like Add, but (unless the user turned it off) it waits in the list as
+// Pending until the user confirms name, folder and options in the download dialog.
+func (m *Manager) Ask(link string, header http.Header) (Item, error) {
+	return m.add(link, header, true)
+}
+
+func (m *Manager) add(link string, header http.Header, ask bool) (Item, error) {
 	link = strings.TrimSpace(link)
 	if len(link) > 8192 {
 		return Item{}, errors.New("link is too long")
@@ -392,6 +454,9 @@ func (m *Manager) Add(link string, header http.Header) (Item, error) {
 		return Item{}, ErrDuplicate
 	}
 	it := &Item{ID: newID(), URL: link, Status: Queued, Added: time.Now(), Size: -1, header: header}
+	if len(header) > 0 {
+		it.Auth = sealHeader(header) // "" if encryption isn't available: then memory only
+	}
 	switch {
 	case strings.HasPrefix(link, "magnet:"):
 		mag, err := metainfo.ParseMagnetUri(link)
@@ -405,19 +470,27 @@ func (m *Manager) Add(link string, header http.Header) (Item, error) {
 			return Item{}, errors.New("only http, https and magnet links are supported")
 		}
 		it.Kind, it.Name = KindHTTP, engine.SafeName(filepath.Base(u.Path))
+		if video.IsVideoPage(link) {
+			it.Kind, it.Name = KindVideo, "Video: "+u.Hostname()+" (getting title...)"
+		}
 		if strings.HasSuffix(strings.ToLower(u.Path), ".torrent") {
 			data, err := m.fetchTorrentFile(link, header)
 			if err != nil {
 				return Item{}, err
 			}
-			return m.AddTorrentFile(data)
+			return m.addTorrent(data, ask)
 		}
 	}
-	return m.insert(it)
+	return m.insert(it, ask)
 }
 
-// AddTorrentFile queues the contents of a .torrent file.
-func (m *Manager) AddTorrentFile(data []byte) (Item, error) {
+// AddTorrentFile queues the contents of a .torrent file straight away.
+func (m *Manager) AddTorrentFile(data []byte) (Item, error) { return m.addTorrent(data, false) }
+
+// AskTorrentFile adds a .torrent file through the download dialog (see Ask).
+func (m *Manager) AskTorrentFile(data []byte) (Item, error) { return m.addTorrent(data, true) }
+
+func (m *Manager) addTorrent(data []byte, ask bool) (Item, error) {
 	mi, err := metainfo.Load(bytes.NewReader(data))
 	if err != nil {
 		return Item{}, fmt.Errorf("not a valid .torrent file: %w", err)
@@ -428,7 +501,7 @@ func (m *Manager) AddTorrentFile(data []byte) (Item, error) {
 	}
 	it := &Item{ID: newID(), Kind: KindTorrent, Torrent: data, Name: engine.SafeName(info.BestName()),
 		Size: info.TotalLength(), Status: Queued, Added: time.Now(), Hash: mi.HashInfoBytes().HexString()}
-	return m.insert(it)
+	return m.insert(it, ask)
 }
 
 func (m *Manager) fetchTorrentFile(link string, header http.Header) ([]byte, error) {
@@ -465,16 +538,229 @@ const MaxTorrentFile = 10 << 20
 
 // insert adds it unless the same link or torrent is already active. The check happens under
 // the lock, so two adds at the same moment (e.g. a double click) can't both get in.
-func (m *Manager) insert(it *Item) (Item, error) {
+func (m *Manager) insert(it *Item, ask bool) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.activeLocked(it.URL, it.Hash) {
 		return Item{}, ErrDuplicate
 	}
+	if ask && !m.settings.SkipAddDialog {
+		it.Status = Pending
+	}
 	m.items = append(m.items, it)
 	m.saveLocked()
 	m.schedule()
+	if it.Status == Pending {
+		go m.describe(it)
+		if m.OnPending != nil {
+			go m.OnPending(*it)
+		}
+	}
 	return *it, nil
+}
+
+// describe fills in a pending download's real name and size (asking the server or yt-dlp),
+// so the download dialog shows them while the user decides.
+func (m *Manager) describe(it *Item) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	m.mu.Lock()
+	kind, link, header, ytdlp := it.Kind, it.URL, it.header, m.settings.YtDlp
+	m.mu.Unlock()
+	switch kind {
+	case KindHTTP:
+		if info, err := engine.Probe(ctx, m.httpClient(), link, header); err == nil && !info.WebPage {
+			m.mu.Lock()
+			if it.Status == Pending {
+				it.Name, it.Size = info.Name, info.Size
+			}
+			m.mu.Unlock()
+		}
+	case KindVideo:
+		if exe, err := video.Find(ytdlp); err == nil {
+			if title, err := video.Probe(ctx, exe, link); err == nil && title != "" {
+				m.mu.Lock()
+				if it.Status == Pending {
+					it.Name = engine.SafeName(title)
+				}
+				m.mu.Unlock()
+			}
+		}
+	}
+}
+
+// Choice is what the user decided in the download dialog.
+type Choice struct {
+	Name    string `json:"name"`    // file name ("" = keep the suggested one)
+	Dir     string `json:"dir"`     // folder ("" = the download folder)
+	LimitKB int64  `json:"limitKB"` // speed cap for this download, 0 = none
+	SHA256  string `json:"sha256"`  // expected checksum, "" = don't check
+	Start   bool   `json:"start"`   // start now, or keep it paused for later
+}
+
+// Confirm applies the download dialog to a pending download and starts or parks it.
+func (m *Manager) Confirm(id string, c Choice) error {
+	c.Name, c.Dir, c.SHA256 = strings.TrimSpace(c.Name), strings.TrimSpace(c.Dir), strings.ToLower(strings.TrimSpace(c.SHA256))
+	if c.LimitKB < 0 || c.LimitKB > 10_000_000 {
+		return errors.New("speed limit must be 0 (no limit) to 10000000 KB/s")
+	}
+	if c.SHA256 != "" && !isSHA256(c.SHA256) {
+		return errors.New("a SHA-256 checksum is 64 characters of 0-9 and a-f")
+	}
+	if c.Dir != "" {
+		if !filepath.IsAbs(c.Dir) {
+			return errors.New("the folder must be a full path")
+		}
+		if err := os.MkdirAll(c.Dir, 0o755); err != nil {
+			return fmt.Errorf("can't use that folder: %w", err)
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	it := m.find(id)
+	if it == nil {
+		return ErrNotFound
+	}
+	if it.Status != Pending {
+		return errors.New("this download was already started")
+	}
+	it.LimitKB, it.SHA256 = c.LimitKB, c.SHA256
+	switch it.Kind {
+	case KindHTTP:
+		name := it.Name
+		if c.Name != "" {
+			name = engine.SafeName(c.Name)
+		}
+		dir := c.Dir
+		if dir == "" {
+			dir = m.dirForLocked(name)
+		}
+		it.Name, it.Path = name, m.freePathInLocked(dir, name)
+	default: // torrents and videos: the folder; their files are named by the torrent / the video
+		if c.Dir != "" {
+			it.Dir = c.Dir
+		}
+	}
+	it.Status = Paused
+	if c.Start {
+		it.Status = Queued
+	}
+	m.saveLocked()
+	m.schedule()
+	return nil
+}
+
+func isSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for _, r := range s {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ErrChecksum is returned when a finished file doesn't match the SHA-256 the user gave.
+var ErrChecksum = errors.New("the finished file doesn't match the SHA-256 you gave: it may be corrupted or tampered with. Don't open it; download it again")
+
+// afterDownload runs the safety checks on a finished download before it counts as done:
+// the checksum (if the user gave one) and a Microsoft Defender scan (unless turned off).
+func (m *Manager) afterDownload(ctx context.Context, it *Item, path string) error {
+	m.mu.Lock()
+	want, skipScan := it.SHA256, m.settings.SkipScan
+	m.mu.Unlock()
+	note := func(s string) { m.mu.Lock(); it.Note, it.Speed = s, 0; m.mu.Unlock() }
+	defer note("")
+	if want != "" {
+		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
+			note("Checking the checksum...")
+			got, err := fileSHA256(ctx, path)
+			if err != nil {
+				return err
+			}
+			if got != want {
+				return ErrChecksum
+			}
+		}
+	}
+	if !skipScan {
+		note("Scanning for viruses...")
+		if err := scan(ctx, path); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func fileSHA256(ctx context.Context, path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	buf := make([]byte, 1<<20)
+	for {
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		n, err := f.Read(buf)
+		h.Write(buf[:n])
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// runVideo downloads a video page with yt-dlp.
+func (m *Manager) runVideo(ctx context.Context, it *Item) error {
+	m.mu.Lock()
+	ytdlp, dir, header := m.settings.YtDlp, it.Dir, it.header
+	if dir == "" {
+		dir = m.settings.Dir
+		if m.settings.Categories {
+			dir = filepath.Join(dir, "Video")
+		}
+		it.Dir = dir
+	}
+	limit := m.settings.SpeedLimitKB * 1024
+	if it.LimitKB > 0 && (limit == 0 || it.LimitKB*1024 < limit) {
+		limit = it.LimitKB * 1024
+	}
+	m.mu.Unlock()
+
+	exe, err := video.Find(ytdlp)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("can't use the download folder %s: %w", dir, err)
+	}
+	path, err := video.Download(ctx, video.Options{
+		YtDlp: exe, URL: it.URL, Dir: dir, Cookie: header.Get("Cookie"), LimitBytes: limit,
+		OnTitle: func(title string) {
+			m.mu.Lock()
+			it.Name = engine.SafeName(title)
+			m.mu.Unlock()
+		},
+		OnProgress: func(done, size, speed int64) { m.progress(it, done, size, speed) },
+	})
+	if err != nil {
+		return err
+	}
+	m.mu.Lock()
+	it.Path, it.Name = path, filepath.Base(path)
+	if fi, err := os.Stat(path); err == nil {
+		it.Size, it.Done = fi.Size(), fi.Size()
+	}
+	m.mu.Unlock()
+	return m.afterDownload(ctx, it, path)
 }
 
 // activeLocked reports whether an unfinished item has this link or torrent hash.
@@ -489,6 +775,32 @@ func (m *Manager) activeLocked(link, hash string) bool {
 		}
 	}
 	return false
+}
+
+// sealHeader encrypts the browser's Cookie/Referer for saving; "" when it can't.
+func sealHeader(h http.Header) string {
+	plain, err := json.Marshal(h)
+	if err != nil {
+		return ""
+	}
+	sealed, err := protect(plain)
+	if err != nil {
+		return ""
+	}
+	return base64.StdEncoding.EncodeToString(sealed)
+}
+
+func openHeader(s string) (http.Header, error) {
+	sealed, err := base64.StdEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	plain, err := unprotect(sealed)
+	if err != nil {
+		return nil, err
+	}
+	var h http.Header
+	return h, json.Unmarshal(plain, &h)
 }
 
 func newID() string {
@@ -515,6 +827,14 @@ func (m *Manager) Pause(id string) error {
 	if it == nil {
 		return ErrNotFound
 	}
+	if it.Status == Seeding { // "pause" on a sharing torrent = stop sharing; it's already done
+		if it.cancel != nil {
+			it.cancel()
+		}
+		it.Status, it.Speed = Done, 0
+		m.saveLocked()
+		return nil
+	}
 	if it.Status == Running || it.Status == Queued {
 		if it.cancel != nil {
 			it.cancel()
@@ -540,6 +860,47 @@ func (m *Manager) Resume(id string) error {
 		m.schedule()
 	}
 	return nil
+}
+
+// PauseAll pauses every download that is running or waiting, and stops sharing torrents.
+func (m *Manager) PauseAll() {
+	for _, id := range m.ids(func(it *Item) bool {
+		return it.Status == Running || it.Status == Queued || it.Status == Seeding
+	}) {
+		m.Pause(id)
+	}
+}
+
+// ResumeAll starts every paused or failed download again.
+func (m *Manager) ResumeAll() {
+	for _, id := range m.ids(func(it *Item) bool { return it.Status == Paused || it.Status == Failed }) {
+		m.Resume(id)
+	}
+}
+
+// RemoveAll takes items off the list: only finished ones, or all of them. Files on disk
+// are kept; only our unfinished .part files are cleaned up, as with a single remove.
+func (m *Manager) RemoveAll(finishedOnly bool) error {
+	var errs []error
+	for _, id := range m.ids(func(it *Item) bool { return !finishedOnly || it.Status == Done }) {
+		if err := m.Remove(id, false); err != nil && !errors.Is(err, ErrNotFound) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// ids lists the items matching keep, so bulk actions don't hold the lock while they run.
+func (m *Manager) ids(keep func(*Item) bool) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for _, it := range m.items {
+		if keep(it) {
+			out = append(out, it.ID)
+		}
+	}
+	return out
 }
 
 // Remove takes an item off the list. With deleteFiles it also deletes what it downloaded.
@@ -582,7 +943,7 @@ func (m *Manager) Remove(id string, deleteFiles bool) error {
 		return nil
 	}
 	// Only delete inside the download folder, never a path that escaped it.
-	if !m.insideDownloads(it.Path) {
+	if !m.insideDownloads(it.Path, it.Dir) {
 		return errors.New("file is outside the download folder; not deleting it")
 	}
 	if it.Kind == KindTorrent {
@@ -594,11 +955,11 @@ func (m *Manager) Remove(id string, deleteFiles bool) error {
 	return nil
 }
 
-// insideDownloads is true when p is inside the download folder, or the folder torrents
-// were started in (they keep it until restart, even if the setting changed).
-func (m *Manager) insideDownloads(p string) bool {
+// insideDownloads is true when p is inside the download folder, or the folder this
+// download was saved to (own: a torrent keeps its folder even if the setting changed).
+func (m *Manager) insideDownloads(p, own string) bool {
 	m.mu.Lock()
-	dirs := []string{m.settings.Dir, m.tcDir}
+	dirs := []string{m.settings.Dir, own}
 	m.mu.Unlock()
 	for _, dir := range dirs {
 		if dir == "" {
@@ -700,9 +1061,12 @@ func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 				err = fmt.Errorf("internal error: %v", r)
 			}
 		}()
-		if it.Kind == KindTorrent {
+		switch it.Kind {
+		case KindTorrent:
 			err = m.runTorrent(ctx, it)
-		} else {
+		case KindVideo:
+			err = m.runVideo(ctx, it)
+		default:
 			err = m.runHTTP(ctx, it)
 		}
 	}()
@@ -724,11 +1088,18 @@ func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 	case err != nil:
 		log.Printf("download %s (%s) failed: %v", it.ID, it.URL, err)
 		it.Status, it.Error = Failed, friendly(err)
+	case it.Status == Seeding:
+		// Finished sharing. It was marked, announced and counted as done when it finished downloading.
+		it.Status = Done
 	default:
 		it.Status, it.Done, it.Error, it.retries = Done, max(it.Size, it.Done), "", 0
+		it.Auth, it.header = "", nil // the login is no longer needed: don't keep it
 		markFromInternet(it.Path, it.URL)
+		if m.OnFinished != nil {
+			go m.OnFinished(*it)
+		}
 	}
-	if (it.Status == Done || it.Status == Failed) && ctx.Err() == nil && m.OnFinished != nil {
+	if it.Status == Failed && ctx.Err() == nil && m.OnFinished != nil {
 		go m.OnFinished(*it)
 	}
 	m.saveLocked()
@@ -739,6 +1110,10 @@ func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 // transient is true for problems that often fix themselves: a dropped connection, being
 // offline for a moment, or a busy server. Those are retried automatically.
 func transient(err error) bool {
+	var te *video.TemporaryError
+	if errors.As(err, &te) {
+		return true // a video site's momentary 403 / timeout
+	}
 	var se *engine.StatusError
 	if errors.As(err, &se) {
 		return se.Code >= 500 || se.Code == http.StatusTooManyRequests || se.Code == http.StatusRequestTimeout
@@ -782,7 +1157,8 @@ func friendly(err error) string {
 		return "The disk is full. Free up some space, then press resume: nothing downloaded so far is lost."
 	case errors.Is(err, os.ErrPermission):
 		return "No permission to write to the download folder."
-	case errors.Is(err, engine.ErrNoSpace), errors.Is(err, engine.ErrWebPage), errors.Is(err, engine.ErrInsecureRedirect):
+	case errors.Is(err, engine.ErrNoSpace), errors.Is(err, engine.ErrWebPage), errors.Is(err, engine.ErrInsecureRedirect),
+		errors.Is(err, ErrChecksum), errors.Is(err, ErrThreat), errors.Is(err, video.ErrNoYtDlp):
 		return capitalize(err.Error())
 	case errors.As(err, &uerr):
 		return uerr.Err.Error() // drop the `Get "https://...":` prefix, the link is already shown
@@ -815,6 +1191,10 @@ func (m *Manager) progress(it *Item, done, size, speed int64) {
 func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 	m.mu.Lock()
 	path, header, conns, client := it.Path, it.header, m.settings.Connections, m.client
+	var itemLimiter *rate.Limiter
+	if it.LimitKB > 0 {
+		itemLimiter = rate.NewLimiter(rate.Limit(it.LimitKB*1024), limiterBurst)
+	}
 	m.mu.Unlock()
 
 	if path == "" {
@@ -839,15 +1219,18 @@ func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
 		return fmt.Errorf("can't use the download folder %s: %w", filepath.Dir(path), err)
 	}
 	final, err := engine.Download(ctx, client, engine.Options{
-		URL: it.URL, Path: path, Connections: conns, Header: header, Limiter: m.limiter,
+		URL: it.URL, Path: path, Connections: conns, Header: header, Limiter: m.limiter, ItemLimiter: itemLimiter,
 		OnProgress: func(done, size, speed int64) { m.progress(it, done, size, speed) },
 	})
-	if err == nil && final != path {
+	if err != nil {
+		return err
+	}
+	if final != path {
 		m.mu.Lock()
 		it.Path, it.Name = final, filepath.Base(final)
 		m.mu.Unlock()
 	}
-	return err
+	return m.afterDownload(ctx, it, final)
 }
 
 var ErrDuplicate = errors.New("this link is already in your list")
@@ -861,8 +1244,8 @@ func (m *Manager) Check(ctx context.Context, link string, header http.Header) er
 	if len(link) > 8192 {
 		return errors.New("link is too long")
 	}
-	if strings.HasPrefix(link, "magnet:") {
-		return nil
+	if strings.HasPrefix(link, "magnet:") || video.IsVideoPage(link) {
+		return nil // nothing to probe: the torrent network / yt-dlp handle these
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
@@ -1089,14 +1472,24 @@ func (m *Manager) hasActive(link string) bool {
 // freePathLocked picks a file name in the download folder that neither an existing file
 // nor another download is using, so nothing gets overwritten. Caller holds m.mu.
 func (m *Manager) freePathLocked(name string) string {
-	ext := filepath.Ext(name)
-	stem := strings.TrimSuffix(name, ext)
+	return m.freePathInLocked(m.dirForLocked(name), name)
+}
+
+// dirForLocked is the download folder, or its category subfolder when sorting is on.
+func (m *Manager) dirForLocked(name string) string {
 	dir := m.settings.Dir
 	if m.settings.Categories {
 		if c := category(name); c != "" {
 			dir = filepath.Join(dir, c)
 		}
 	}
+	return dir
+}
+
+// freePathInLocked picks a name in dir no file or other download is using. Caller holds m.mu.
+func (m *Manager) freePathInLocked(dir, name string) string {
+	ext := filepath.Ext(name)
+	stem := strings.TrimSuffix(name, ext)
 	for i := 0; ; i++ {
 		n := name
 		if i > 0 {
@@ -1124,13 +1517,16 @@ func (m *Manager) pathTakenLocked(p string) bool {
 	return false
 }
 
+// keepOpen shares one piece-completion database between every torrent's storage: the
+// storage's Close would otherwise close it for all of them.
+type keepOpen struct{ storage.PieceCompletion }
+
+func (keepOpen) Close() error { return nil }
+
 func (m *Manager) torrentClient() (*torrent.Client, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.tc != nil {
-		// Never restart a live client: running torrents would hang. A new download folder
-		// applies to torrents after the app restarts.
-		// shortcut: per-torrent storage dirs would apply it at once; do that if users ask.
 		return m.tc, nil
 	}
 	completion, err := storage.NewBoltPieceCompletion(m.dataDir)
@@ -1140,19 +1536,83 @@ func (m *Manager) torrentClient() (*torrent.Client, error) {
 	cfg := torrent.NewDefaultClientConfig()
 	cfg.ListenPort = 0 // any free port, so a second torrent app doesn't block us
 	cfg.DownloadRateLimiter = m.limiter
+	cfg.Seed = true // sharing after finishing is decided per torrent by the share ratio
+	// Every torrent brings its own storage (runTorrent), but without a default the library
+	// opens one in the current folder and leaves a .torrent.bolt.db wherever the app started.
+	cfg.DataDir = m.dataDir
 	cfg.DefaultStorage = storage.NewFileOpts(storage.NewFileClientOpts{
 		ClientBaseDir:   m.settings.Dir,
-		PieceCompletion: completion,
+		PieceCompletion: keepOpen{completion},
 		FilePathMaker:   safeTorrentPath,
 	})
+	cfg.HTTPUserAgent = engine.UserAgent
+	// Trackers and web seeds go through the proxy setting, read live so a change applies at
+	// once. (The library can't proxy peer connections; Settings says so.)
+	cfg.HTTPProxy = func(r *http.Request) (*url.URL, error) {
+		fn, err := engine.ProxyFunc(m.Settings().Proxy)
+		if err != nil || fn == nil {
+			return nil, err
+		}
+		return fn(r)
+	}
 	cfg.Logger = cfg.Logger.WithFilterLevel(alog.Error)
 	tc, err := torrent.NewClient(cfg)
 	if err != nil {
 		completion.Close()
 		return nil, fmt.Errorf("torrent: %w", err)
 	}
-	m.tc, m.tcDir = tc, m.settings.Dir
+	m.tc, m.pc = tc, completion
 	return tc, nil
+}
+
+// torrentDirLocked is the folder a torrent's files go in. It's decided once (download folder
+// at that moment, plus a category subfolder when sorting is on) and remembered, so the torrent
+// always continues where its data is, even after the download folder setting changes.
+// Caller holds m.mu.
+func (m *Manager) torrentDirLocked(it *Item, info *metainfo.Info) string {
+	if it.Dir != "" {
+		return it.Dir
+	}
+	dir := m.settings.Dir
+	if m.settings.Categories && info != nil {
+		if c := category(largestFile(info)); c != "" {
+			dir = filepath.Join(dir, c)
+		}
+	}
+	it.Dir = dir
+	return dir
+}
+
+// prepareSparse creates each not-yet-existing torrent file (as the library's ".part" file)
+// sparse, so unticked files and not-yet-downloaded parts don't take real disk space.
+func prepareSparse(dir string, info *metainfo.Info) {
+	files := info.UpvertedFiles()
+	for i := range files {
+		p := filepath.Join(dir, safeTorrentPath(storage.FilePathMakerOpts{Info: info, File: &files[i]}))
+		if _, err := os.Lstat(p); err == nil {
+			continue // already finished
+		}
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		if err := createSparse(p + ".part"); err != nil && !errors.Is(err, os.ErrExist) {
+			log.Printf("sparse %s: %v", p, err)
+		}
+	}
+}
+
+func largestFile(info *metainfo.Info) string {
+	if len(info.Files) == 0 {
+		return info.BestName()
+	}
+	best := info.Files[0]
+	for _, f := range info.Files {
+		if f.Length > best.Length {
+			best = f
+		}
+	}
+	if p := best.BestPath(); len(p) > 0 {
+		return p[len(p)-1]
+	}
+	return info.BestName()
 }
 
 // safeTorrentPath cleans every path part a torrent supplies, so a hostile torrent can't
@@ -1173,17 +1633,36 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 	if err != nil {
 		return err
 	}
-	var t *torrent.Torrent
+	var spec *torrent.TorrentSpec
 	if it.Torrent != nil {
 		mi, err := metainfo.Load(bytes.NewReader(it.Torrent))
 		if err != nil {
 			return err
 		}
-		t, err = tc.AddTorrent(mi)
-		if err != nil {
+		if spec, err = torrent.TorrentSpecFromMetaInfoErr(mi); err != nil {
 			return err
 		}
-	} else if t, err = tc.AddMagnet(it.URL); err != nil {
+	} else if spec, err = torrent.TorrentSpecFromMagnetUri(it.URL); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	pc := m.pc
+	m.mu.Unlock()
+	spec.Storage = storage.NewFileOpts(storage.NewFileClientOpts{
+		ClientBaseDir:   "", // unused: TorrentDirMaker picks the folder
+		PieceCompletion: keepOpen{pc},
+		FilePathMaker:   safeTorrentPath,
+		// Called when the torrent's file list is known, before its files are opened.
+		TorrentDirMaker: func(_ string, info *metainfo.Info, _ metainfo.Hash) string {
+			m.mu.Lock()
+			dir := m.torrentDirLocked(it, info)
+			m.mu.Unlock()
+			prepareSparse(dir, info)
+			return dir
+		},
+	})
+	t, _, err := tc.AddTorrentSpec(spec)
+	if err != nil {
 		return err
 	}
 	defer t.Drop() // pause = stop the torrent; finished pieces are remembered on disk
@@ -1197,7 +1676,7 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 	files := t.Files()
 	m.mu.Lock()
 	it.Name = engine.SafeName(info.BestName())
-	it.Path = filepath.Join(m.tcDir, it.Name) // where the torrent client really writes
+	it.Path = filepath.Join(m.torrentDirLocked(it, info), it.Name)
 	if len(it.Files) != len(files) {
 		it.Files = make([]TorrentFile, len(files))
 		for i, f := range files {
@@ -1234,7 +1713,7 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 			it.Size = size
 			last = selectedDone(files, skip)
 		}
-		skip, dir := it.Skip, m.tcDir
+		skip, dir := it.Skip, it.Dir
 		m.mu.Unlock()
 
 		if changed {
@@ -1258,6 +1737,56 @@ func (m *Manager) runTorrent(ctx context.Context, it *Item) error {
 		last = done
 		m.progress(it, done, size, int64(speed))
 		if done >= size {
+			m.mu.Lock()
+			path := it.Path
+			m.mu.Unlock()
+			if err := m.afterDownload(ctx, it, path); err != nil {
+				return err
+			}
+			return m.share(ctx, it, t, size)
+		}
+	}
+}
+
+// share keeps a finished torrent uploading to others until it has given back SeedRatio
+// times its size (0 = stop right away). The download already counts as finished: it gets
+// its notification and frees its slot in the queue while it shares.
+func (m *Manager) share(ctx context.Context, it *Item, t *torrent.Torrent, size int64) error {
+	m.mu.Lock()
+	ratio := m.settings.SeedRatio
+	if ratio <= 0 || size <= 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	it.Status, it.Done, it.Speed, it.Error = Seeding, size, 0, ""
+	markFromInternet(it.Path, it.URL)
+	if m.OnFinished != nil {
+		go m.OnFinished(*it)
+	}
+	m.saveLocked()
+	m.schedule() // its download slot is free now
+	m.mu.Unlock()
+
+	st := t.Stats()
+	start := st.BytesWrittenData.Int64()
+	last := start
+	var speed float64
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-tick.C:
+		}
+		st := t.Stats()
+		up := st.BytesWrittenData.Int64()
+		speed = 0.7*speed + 0.3*float64(up-last)
+		last = up
+		m.mu.Lock()
+		it.Uploaded, it.Speed = up-start, int64(speed)
+		m.mu.Unlock()
+		if float64(up-start) >= ratio*float64(size) {
 			return nil
 		}
 	}
@@ -1331,9 +1860,15 @@ func (m *Manager) Close() {
 		if it.Status == Running {
 			it.Status = Queued
 		}
+		if it.Status == Seeding {
+			it.Status = Done // sharing stops when the app closes; it doesn't restart by itself
+		}
 	}
 	m.saveLocked()
 	if m.tc != nil {
 		m.tc.Close()
+	}
+	if m.pc != nil {
+		m.pc.Close()
 	}
 }

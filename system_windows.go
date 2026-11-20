@@ -1,9 +1,7 @@
 package main
 
 import (
-	"os"
 	"os/exec"
-	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -37,11 +35,16 @@ func setAutostart(on bool) error {
 		}
 		return nil
 	}
-	exe, err := os.Executable()
+	return k.SetStringValue(runName, `"`+currentExe()+`" --hidden`)
+}
+
+// setAutostartPath points "start with Windows" at a specific .exe (the installed copy).
+func setAutostartPath(exe string) error {
+	k, _, err := registry.CreateKey(registry.CURRENT_USER, runKey, registry.SET_VALUE)
 	if err != nil {
 		return err
 	}
-	exe, _ = filepath.EvalSymlinks(exe)
+	defer k.Close()
 	return k.SetStringValue(runName, `"`+exe+`" --hidden`)
 }
 

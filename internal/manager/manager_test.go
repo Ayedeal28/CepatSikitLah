@@ -380,6 +380,8 @@ func TestBadSettingsRejected(t *testing.T) {
 		{Dir: t.TempDir(), Connections: 0, MaxActive: 3},
 		{Dir: t.TempDir(), Connections: 8, MaxActive: 99},
 		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, SpeedLimitKB: -1},
+		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, SeedRatio: -1},
+		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, SeedRatio: 101},
 		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, Schedule: true, From: "25:00", To: "07:00"},
 		{Dir: t.TempDir(), Connections: 8, MaxActive: 3, Schedule: true, From: "07:00", To: "07:00"},
 	} {

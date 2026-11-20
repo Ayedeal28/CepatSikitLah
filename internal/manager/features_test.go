@@ -7,11 +7,154 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+// A download that needs a login keeps its cookie across a restart, encrypted on disk,
+// and the cookie is deleted once the download is done.
+func TestLoginSurvivesRestartEncrypted(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("DPAPI is Windows only")
+	}
+	var mu sync.Mutex
+	open := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "session=s3cret" {
+			http.Error(w, "log in first", http.StatusForbidden)
+			return
+		}
+		mu.Lock()
+		ok := open
+		mu.Unlock()
+		if !ok {
+			http.Error(w, "busy", http.StatusServiceUnavailable) // keep it unfinished for now
+			return
+		}
+		http.ServeContent(w, r, "f", time.Time{}, bytes.NewReader([]byte("members only")))
+	}))
+	defer srv.Close()
+
+	dataDir, dir := t.TempDir(), t.TempDir()
+	m, _ := New(dataDir)
+	m.SetSettings(Settings{Dir: dir, Connections: 2, MaxActive: 1})
+	it, err := m.Add(srv.URL+"/secret.txt", http.Header{"Cookie": {"session=s3cret"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Pause(it.ID)
+	m.Close()
+
+	raw, _ := os.ReadFile(filepath.Join(dataDir, "downloads.json"))
+	if strings.Contains(string(raw), "s3cret") {
+		t.Fatal("cookie written to disk in plain text")
+	}
+	if !strings.Contains(string(raw), `"auth"`) {
+		t.Fatal("cookie not saved at all")
+	}
+
+	mu.Lock()
+	open = true
+	mu.Unlock()
+	m2, _ := New(dataDir) // restart: the cookie must come back
+	defer m2.Close()
+	m2.Resume(it.ID)
+	got := waitFor(t, m2, it.ID, Done)
+	if b, _ := os.ReadFile(got.Path); string(b) != "members only" {
+		t.Fatalf("content %q", b)
+	}
+	m2.Close()
+	raw, _ = os.ReadFile(filepath.Join(dataDir, "downloads.json"))
+	if strings.Contains(string(raw), `"auth"`) {
+		t.Fatal("cookie kept after the download finished")
+	}
+}
+
+// Opening the app must not start downloads by itself unless the setting says so.
+func TestNothingStartsOnOpenByDefault(t *testing.T) {
+	dataDir := t.TempDir()
+	os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte(`{"dir":"`+strings.ReplaceAll(t.TempDir(), `\`, `\\`)+`","connections":2,"maxActive":3}`), 0o644)
+	os.WriteFile(filepath.Join(dataDir, "downloads.json"), []byte(`[
+	 {"id":"a","kind":"http","url":"https://x.invalid/a.zip","status":"downloading"},
+	 {"id":"b","kind":"http","url":"https://x.invalid/b.zip","status":"queued"}]`), 0o644)
+	m, err := New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, it := range m.List() {
+		if it.Status != Paused {
+			t.Errorf("%s is %s after opening; want paused", it.ID, it.Status)
+		}
+	}
+}
+
+func TestResumeOnStartSetting(t *testing.T) {
+	dataDir := t.TempDir()
+	os.WriteFile(filepath.Join(dataDir, "settings.json"), []byte(`{"dir":"`+strings.ReplaceAll(t.TempDir(), `\`, `\\`)+`","connections":2,"maxActive":3,"resumeOnStart":true}`), 0o644)
+	os.WriteFile(filepath.Join(dataDir, "downloads.json"), []byte(`[
+	 {"id":"a","kind":"http","url":"https://x.invalid/a.zip","status":"downloading"},
+	 {"id":"p","kind":"http","url":"https://x.invalid/p.zip","status":"paused"}]`), 0o644)
+	m, err := New(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	for _, it := range m.List() {
+		switch {
+		case it.ID == "a" && it.Status == Paused:
+			t.Error("with the setting on, an unfinished download should continue")
+		case it.ID == "p" && it.Status != Paused:
+			t.Error("a download the user paused must stay paused")
+		}
+	}
+}
+
+func TestBulkActions(t *testing.T) {
+	m, _ := newTestManager(t)
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(100 * time.Millisecond)
+		http.ServeContent(w, r, "f", time.Time{}, bytes.NewReader(bytes.Repeat([]byte("z"), 4<<20)))
+	}))
+	defer slow.Close()
+	quick := fileServer([]byte("done"))
+	defer quick.Close()
+	done, _ := m.Add(quick.URL+"/done.txt", nil)
+	waitFor(t, m, done.ID, Done)
+	s := m.Settings()
+	s.SpeedLimitKB = 512 // keep the slow ones running long enough to pause
+	m.SetSettings(s)
+	a, _ := m.Add(slow.URL+"/a.bin", nil)
+	b, _ := m.Add(slow.URL+"/b.bin", nil)
+
+	m.PauseAll()
+	waitFor(t, m, a.ID, Paused)
+	waitFor(t, m, b.ID, Paused)
+	m.ResumeAll()
+	for _, it := range m.List() {
+		if it.ID != done.ID && it.Status == Paused {
+			t.Fatalf("%s still paused after Start all", it.Name)
+		}
+	}
+	if err := m.RemoveAll(true); err != nil { // clear finished
+		t.Fatal(err)
+	}
+	if len(m.List()) != 2 {
+		t.Fatalf("clear finished left %d items, want 2", len(m.List()))
+	}
+	if b, _ := os.ReadFile(filepath.Join(m.Settings().Dir, "done.txt")); string(b) != "done" {
+		t.Fatal("clearing the list deleted a finished file")
+	}
+	if err := m.RemoveAll(false); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.List()) != 0 {
+		t.Fatal("remove all left items")
+	}
+}
 
 func TestCategories(t *testing.T) {
 	m, dir := newTestManager(t)

@@ -1,4 +1,4 @@
-// Package sysstat reads whole-PC numbers for the window's graphs.
+// Package sysstat reads computer-wide numbers (internet use from all apps) for the window's graphs.
 package sysstat
 
 import (
@@ -7,12 +7,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// hardwareInterface is bit 0 of MIB_IF_ROW2.InterfaceAndOperStatusFlags ("HardwareInterface").
+const hardwareInterface = 0x01
+
 // NetBytes returns the total bytes received and sent by this PC since its network adapters
 // started, over every adapter that is up (Wi-Fi, Ethernet, ...). The window turns two
 // readings into download/upload speeds. The loopback adapter (this PC talking to itself)
 // is left out.
-// shortcut: a VPN adapter counts the same traffic as the adapter under it, so totals can
-// read double on a VPN; skip tunnel adapters if that confuses people.
+// Only hardware adapters count: a VPN or virtual switch carries the same traffic again on
+// top of the real network card, so counting it too would show double.
 func NetBytes() (rx, tx uint64, err error) {
 	size := uint32(16 << 10)
 	var buf []uint64 // uint64 keeps the struct memory 8-byte aligned
@@ -37,6 +40,9 @@ func NetBytes() (rx, tx uint64, err error) {
 			row.InterfaceIndex = a.Ipv6IfIndex
 		}
 		if windows.GetIfEntry2Ex(windows.MibIfEntryNormal, &row) != nil {
+			continue
+		}
+		if row.InterfaceAndOperStatusFlags&hardwareInterface == 0 {
 			continue
 		}
 		rx += row.InOctets

@@ -61,8 +61,11 @@ async function act(fn) {
 
 function metaText(it) {
   const known = it.size > 0;
+  if (it.note) return it.note; // "Scanning for viruses..." and other finishing steps
   switch (it.status) {
+    case "pending": return "waiting for your OK";
     case "done": return size(it.size) + " · done";
+    case "seeding": return `${size(it.size)} · done · sharing ↑ ${size(it.speed)}/s · gave back ${size(it.uploaded || 0)}`;
     case "error": return "Error: " + it.error;
     case "queued":
       if (it.error) return it.error; // waiting for an automatic retry
@@ -80,7 +83,7 @@ function makeRow(id) {
   const li = $("#row").content.firstElementChild.cloneNode(true);
   li.querySelector(".toggle").onclick = () => {
     const it = lastList.find((x) => x.id === id);
-    const running = it && (it.status === "downloading" || it.status === "queued");
+    const running = it && (it.status === "downloading" || it.status === "queued" || it.status === "seeding");
     act(() => api(running ? "/api/pause" : "/api/resume", { id }));
   };
   li.querySelector(".open").onclick = () => act(() => api("/api/open", { id }));
@@ -88,6 +91,7 @@ function makeRow(id) {
   li.querySelector(".relink").onclick = () => openRelink(id);
   li.querySelector(".files").onclick = () => openFiles(id);
   li.querySelector(".remove").onclick = () => askRemove(id);
+  li.querySelector(".name").onclick = () => { const it = lastList.find((x) => x.id === id); if (it && it.status === "pending") openAddbox(it); };
   return li;
 }
 
@@ -106,23 +110,30 @@ function render(items) {
     li.querySelector(".name").textContent = it.name || it.url;
     li.querySelector(".name").title = it.path || it.url;
     li.querySelector(".meta").textContent = metaText(it);
-    const pct = it.status === "done" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
-    li.querySelector(".fill").style.width = pct + "%";
+    const pct = it.status === "done" || it.status === "seeding" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
+    li.style.setProperty("--p", pct.toFixed(1)); // drives the progress ring
+    li.querySelector(".pct").textContent = Math.floor(pct) + "%";
     li.querySelector(".files").hidden = !(it.files && it.files.length > 1);
     li.querySelector(".openfile").hidden = it.status !== "done";
     // A new link helps when the old one stopped working: paused, failed, or waiting to retry.
     li.querySelector(".relink").hidden = !(it.kind === "http" &&
       (it.status === "paused" || it.status === "error" || (it.status === "queued" && it.error)));
-    const running = it.status === "downloading" || it.status === "queued";
+    const running = it.status === "downloading" || it.status === "queued" || it.status === "seeding";
     const t = li.querySelector(".toggle");
     t.classList.toggle("play", !running);
-    t.title = running ? "Pause" : "Resume";
+    t.title = it.status === "seeding" ? "Stop sharing" : running ? "Pause" : "Resume";
     t.querySelector(".sr").textContent = t.title;
   });
   for (const [id, li] of rows) {
     if (!seen.has(id)) { li.remove(); rows.delete(id); }
   }
   $("#empty").hidden = items.length > 0;
+  // Bulk buttons only work when there's something for them to act on.
+  const has = (...st) => items.some((x) => st.includes(x.status));
+  $("#all-resume").disabled = !has("paused", "error");
+  $("#all-pause").disabled = !has("downloading", "queued", "seeding");
+  $("#all-clear").disabled = !has("done");
+  $("#all-remove").disabled = items.length === 0;
 
   const active = items.filter((x) => x.status === "downloading");
   const speed = active.reduce((s, x) => s + x.speed, 0);
@@ -155,6 +166,8 @@ async function refresh() {
       $("#sched").textContent = `Schedule is on: downloads run between ${settings.from} and ${settings.to}${days}.`;
     }
     autostartOn = !!data.autostart;
+    showInstallBanner(data.installed === false);
+    maybeOpenAddbox(data.items || []);
     const p = data.power || {};
     if (document.activeElement !== $("#after")) $("#after").value = p.action || "";
     $("#power").hidden = p.seconds === undefined;
@@ -327,7 +340,12 @@ $("#open-settings").onclick = () => {
   $("#s-days").querySelectorAll("input").forEach((b) => (b.checked = !days.length || days.includes(Number(b.value))));
   $("#s-cat").checked = settings.categories;
   $("#s-auto").checked = autostartOn;
+  $("#s-resume").checked = !!settings.resumeOnStart;
+  $("#s-ask").checked = !settings.skipAddDialog;
+  $("#s-scan").checked = !settings.skipScan;
+  loadVideoTools();
   $("#s-proxy").value = settings.proxy || "";
+  $("#s-seed").value = settings.seedRatio || 0;
   syncSchedInputs();
   $("#s-error").hidden = true;
   $("#settings").showModal();
@@ -365,10 +383,148 @@ $("#s-save").onclick = async (e) => {
       days: picked.length === 7 ? [] : picked, // all seven = every day
       categories: $("#s-cat").checked,
       proxy: $("#s-proxy").value.trim(),
+      seedRatio: Number($("#s-seed").value),
+      resumeOnStart: $("#s-resume").checked,
+      skipAddDialog: !$("#s-ask").checked,
+      skipScan: !$("#s-scan").checked,
+      ytdlp: settings.ytdlp || "",
     });
     $("#settings").close();
   } catch (err) {
     showSettingsError(err.message);
+  }
+};
+
+// --- download dialog (IDM's "Download File Info") ---
+// A new download waits as "pending" until the user confirms here. The app fills in the
+// real name and size while the dialog is open; fields the user typed in are left alone.
+let addboxFor = null, addboxEdited = {};
+function maybeOpenAddbox(items) {
+  const d = $("#addbox");
+  if (d.open) {
+    const it = items.find((x) => x.id === addboxFor);
+    if (!it || it.status !== "pending") { d.close(); addboxFor = null; return; } // removed elsewhere
+    fillAddbox(it);
+    return;
+  }
+  if (document.querySelector("dialog[open]")) return; // don't stack on top of another dialog
+  const next = items.find((x) => x.status === "pending");
+  if (next) openAddbox(next);
+}
+function fillAddbox(it) {
+  if (!addboxEdited.name) $("#ab-name").value = it.name;
+  $("#ab-size").textContent = it.size > 0 ? size(it.size) : it.kind === "video" ? "known when it starts" : "checking…";
+}
+function openAddbox(it) {
+  addboxFor = it.id;
+  addboxEdited = {};
+  $("#ab-link").textContent = it.url || it.name; // textContent: links are untrusted text
+  $("#ab-dir").value = "";
+  $("#ab-dir").placeholder = settings ? settings.dir + (settings.categories ? " (sorted by type)" : "") : "";
+  $("#ab-limit").value = 0;
+  $("#ab-sha").value = "";
+  $("#ab-noask").checked = false;
+  $("#ab-error").hidden = true;
+  $("#ab-video").hidden = it.kind !== "video";
+  $("#ab-name").disabled = it.kind !== "http"; // torrents and videos name their own files
+  fillAddbox(it);
+  $("#addbox").showModal();
+}
+$("#ab-name").oninput = () => (addboxEdited.name = true);
+$("#ab-browse").onclick = async () => {
+  try {
+    const r = await api("/api/pick-folder", {});
+    if (r.dir) $("#ab-dir").value = r.dir;
+  } catch (e) { showAddboxError(e.message); }
+};
+function showAddboxError(msg) {
+  $("#ab-error").textContent = msg;
+  $("#ab-error").hidden = false;
+}
+async function answerAddbox(start) {
+  const id = addboxFor;
+  try {
+    if ($("#ab-noask").checked && settings) {
+      settings = await api("/api/settings", { ...settings, skipAddDialog: true });
+    }
+    await api("/api/confirm", {
+      id, start,
+      name: $("#ab-name").disabled ? "" : $("#ab-name").value.trim(),
+      dir: $("#ab-dir").value.trim(),
+      limitKB: Number($("#ab-limit").value) || 0,
+      sha256: $("#ab-sha").value.trim(),
+    });
+    addboxFor = null;
+    $("#addbox").close();
+    refresh();
+  } catch (e) { showAddboxError(e.message); }
+}
+$("#ab-start").onclick = () => answerAddbox(true);
+$("#ab-later").onclick = () => answerAddbox(false);
+$("#ab-cancel").onclick = async () => {
+  const id = addboxFor;
+  addboxFor = null;
+  $("#addbox").close();
+  await act(() => api("/api/remove", { id, deleteFiles: false }));
+};
+$("#addbox").addEventListener("cancel", (e) => { e.preventDefault(); $("#ab-cancel").click(); }); // Esc = Cancel
+
+// --- install banner ---
+function showInstallBanner(show) {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem("csl.noInstall") === "1"; } catch { /* fine */ }
+  $("#install").hidden = !show || dismissed;
+}
+$("#install-yes").onclick = () => act(async () => {
+  await api("/api/install", {});
+  notice("Installed. Reopening from the Start menu copy…");
+});
+$("#install-no").onclick = () => {
+  try { localStorage.setItem("csl.noInstall", "1"); } catch { /* fine */ }
+  $("#install").hidden = true;
+};
+
+// --- video tools (settings) ---
+async function loadVideoTools() {
+  try {
+    const t = await api("/api/video-tools");
+    $("#vt-status").textContent = t.found
+      ? `yt-dlp is ready${t.ffmpeg ? " (with ffmpeg: best quality)" : " (install ffmpeg too for 1080p and higher)"}.`
+      : "yt-dlp isn't installed yet.";
+    $("#vt-install").textContent = t.found ? "Update yt-dlp and ffmpeg" : "Install yt-dlp and ffmpeg";
+  } catch (e) { $("#vt-status").textContent = e.message; }
+}
+$("#vt-install").onclick = () => act(async () => {
+  await api("/api/video-install", {});
+  notice("A window opened to install yt-dlp and ffmpeg. Follow it, then reopen Settings.");
+});
+
+// --- import links from a text file ---
+$("#links-file").onchange = async (e) => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  if (!f) return;
+  if (f.size > 1024 * 1024) return notice("That file is too big for a list of links (max 1 MB).");
+  const links = (await f.text()).split(/\r?\n/).map((l) => l.trim())
+    .filter((l) => /^(https?:\/\/|magnet:\?)/i.test(l)).slice(0, 1000);
+  if (!links.length) return notice("No http, https or magnet links found in that file.");
+  let added = 0, skipped = 0;
+  for (const url of links) {
+    try { await api("/api/add", { url, quiet: true }); added++; } catch { skipped++; }
+  }
+  notice(`Imported ${added} link${added === 1 ? "" : "s"}` + (skipped ? `, ${skipped} skipped (duplicates or not downloadable)` : "") + ".");
+  refresh();
+};
+
+// --- bulk buttons in the queue header ---
+const bulk = (action) => act(() => api("/api/all", { action }));
+$("#all-resume").onclick = () => bulk("resume");
+$("#all-pause").onclick = () => bulk("pause");
+$("#all-clear").onclick = () => bulk("clear-finished");
+$("#all-remove").onclick = () => {
+  const n = lastList.length;
+  if (confirm(`Remove all ${n} download${n === 1 ? "" : "s"} from the list?\n\nRunning ones stop. Files already downloaded stay on your disk.`)) {
+    bulk("remove-all");
   }
 };
 
@@ -400,7 +556,7 @@ function openRelink(id) {
 
 // --- graphs and stats (bottom panel) ---
 // One sample per refresh (about 1/s), kept for WINDOW_MS. App numbers come from /api/list,
-// which the window polls anyway; whole-PC network and disk numbers from /api/stats.
+// which the window polls anyway; all-apps internet use and disk numbers from /api/stats.
 const WINDOW_MS = 120_000;
 const samples = []; // {t, app, down, up}: ms, bytes/s
 const prevDone = new Map(); // id -> bytes done last time, to count this session's bytes
@@ -465,7 +621,10 @@ async function recordStats(items) {
   stats.peak = Math.max(stats.peak, app);
   if (active) { stats.speedSum += app; stats.speedCount++; }
 
-  $("#st-now").textContent = size(app) + "/s";
+  const [num, unit] = size(app).split(" ");
+  $("#st-now").textContent = num;
+  $("#st-now-unit").textContent = unit + "/s";
+  drawGauge(app);
   $("#st-peak").textContent = size(stats.peak) + "/s";
   $("#st-avg").textContent = size(stats.speedCount ? Math.round(stats.speedSum / stats.speedCount) : 0) + "/s";
   $("#st-total").textContent = size(stats.sessionBytes);
@@ -483,6 +642,38 @@ async function recordStats(items) {
     if (c.el.hidden) continue;
     if (c.el.querySelector(".table-wrap").hidden) draw(c); else fillTable(c);
   }
+}
+
+// The speedometer: its top end is the session peak rounded up, so a slow line still moves
+// the needle and a fast one never pins it.
+// The scale also remembers the best speed of the last 7 days, so it doesn't start from
+// zero each time the app opens. Storage can be unavailable: the gauge then just uses this session.
+const PEAK_KEY = "csl.gaugePeak", WEEK = 7 * 24 * 3600 * 1000;
+function savedPeak() {
+  try {
+    const p = JSON.parse(localStorage.getItem(PEAK_KEY) || "null");
+    return p && Date.now() - p.at < WEEK ? p.v : 0;
+  } catch { return 0; }
+}
+let rememberedPeak = savedPeak();
+function drawGauge(speed) {
+  if (stats.peak > rememberedPeak) {
+    rememberedPeak = stats.peak;
+    try { localStorage.setItem(PEAK_KEY, JSON.stringify({ v: rememberedPeak, at: Date.now() })); } catch { /* fine */ }
+  }
+  const top = niceMax(Math.max(rememberedPeak, stats.peak, speed));
+  const frac = Math.min(1, speed / top);
+  $("#g-arc").setAttribute("stroke-dasharray", `${(frac * 100).toFixed(1)} 100`);
+  $("#g-needle").style.transform = `rotate(${(frac * 180 - 90).toFixed(1)}deg)`;
+  [0, 0.25, 0.5, 0.75, 1].forEach((f, i) => { $("#g-t" + i).textContent = short(top * f); });
+  $("#gauge").setAttribute("aria-label", `Download speed ${size(speed)}/s of a ${size(top)}/s scale`);
+}
+
+// short is size() without the unit name: "5" or "12.5", for the tight gauge ticks.
+function short(b) {
+  if (b === 0) return "0";
+  const s = size(b).split(" ");
+  return s[0].replace(/\.0$/, "") + (s[1] === "B" ? "" : s[1][0]);
 }
 
 // niceMax rounds up to 1, 2 or 5 of a byte unit, so grid labels read like "2.0 MiB".

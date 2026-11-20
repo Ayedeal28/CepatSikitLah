@@ -33,11 +33,17 @@ const (
 	LimiterBurst = bufSize
 )
 
-func wait(ctx context.Context, lim *rate.Limiter, n int) error {
-	if lim == nil || n == 0 {
-		return nil
+// waitAll waits until every limiter (nil ones are skipped) allows n more bytes.
+func waitAll(ctx context.Context, n int, lims ...*rate.Limiter) error {
+	for _, lim := range lims {
+		if lim == nil || n == 0 {
+			continue
+		}
+		if err := lim.WaitN(ctx, n); err != nil {
+			return err
+		}
 	}
-	return lim.WaitN(ctx, n)
+	return nil
 }
 
 // idleTimeout drops a connection that sends no data for this long, so it can be retried.
@@ -124,6 +130,8 @@ type Options struct {
 	// Limiter caps speed in bytes/second, shared across downloads. Nil means unlimited.
 	// Its burst must be at least LimiterBurst.
 	Limiter *rate.Limiter
+	// ItemLimiter caps just this download (on top of Limiter). Nil means no extra cap.
+	ItemLimiter *rate.Limiter
 	// OnProgress is called about twice a second, and once at the end.
 	OnProgress func(done, size, speed int64)
 }
@@ -329,8 +337,9 @@ func Download(ctx context.Context, client *http.Client, opt Options) (string, er
 		firstErr = errors.New("download ended with missing data")
 	}
 	if firstErr != nil {
+		serr := j.flushAndSave(statePath)
 		f.Close()
-		if serr := j.save(statePath); serr != nil {
+		if serr != nil {
 			return "", errors.Join(firstErr, serr)
 		}
 		return "", firstErr
@@ -536,7 +545,7 @@ func (j *job) fetchOnce(parent context.Context, c *chunk) (err error) {
 			if _, err := j.f.WriteAt(buf[:nr], pos); err != nil {
 				return err
 			}
-			if err := wait(ctx, j.opt.Limiter, nr); err != nil {
+			if err := waitAll(ctx, nr, j.opt.Limiter, j.opt.ItemLimiter); err != nil {
 				return err
 			}
 			pos += int64(nr)
@@ -585,7 +594,7 @@ func (j *job) report(statePath string, stop <-chan struct{}) {
 			last, lastT = done, now
 			j.opt.OnProgress(done, size, int64(speed))
 			if saves++; saves%2 == 0 {
-				j.save(statePath) // best effort; the final save reports errors
+				j.flushAndSave(statePath) // best effort; the final save reports errors
 			}
 		}
 	}
@@ -601,6 +610,17 @@ func loadState(p string) *state {
 		return nil
 	}
 	return &st
+}
+
+// flushAndSave makes the downloaded bytes durable before the progress record that counts
+// them, so after a power cut the record never claims data the disk lost.
+func (j *job) flushAndSave(p string) error {
+	if j.f != nil {
+		if err := j.f.Sync(); err != nil {
+			return err
+		}
+	}
+	return j.save(p)
 }
 
 func (j *job) save(p string) error {
@@ -663,7 +683,7 @@ func downloadSingle(parent context.Context, client *http.Client, opt Options) (f
 				f.Close()
 				return "", err
 			}
-			if err := wait(ctx, opt.Limiter, nr); err != nil {
+			if err := waitAll(ctx, nr, opt.Limiter, opt.ItemLimiter); err != nil {
 				f.Close()
 				return "", err
 			}

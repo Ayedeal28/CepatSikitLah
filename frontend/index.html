@@ -8,84 +8,128 @@
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header>
+<header class="topbar">
+  <span class="logo" aria-label="CepatSikitLah">CEPAT<span class="mark">SIKIT</span>LAH</span>
   <form id="add">
-    <input id="link" type="text" placeholder="Paste a link or magnet…" autocomplete="off" spellcheck="false" aria-label="Link to download">
-    <button type="submit" class="primary">Download</button>
+    <input id="link" type="text" placeholder="Paste a link or magnet and go" autocomplete="off" spellcheck="false" aria-label="Link to download">
+    <button type="submit" class="primary go">GO</button>
   </form>
-  <label class="icon-btn" title="Open a .torrent file">
+  <label class="icon-btn raised" title="Import links from a text file (one per line)">
+    <input id="links-file" type="file" accept=".txt,text/plain" hidden>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+    <span class="sr">Import links from a text file</span>
+  </label>
+  <label class="icon-btn raised" title="Open a .torrent file">
     <input id="torrent-file" type="file" accept=".torrent" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5M12 11v6M9 14l3 3 3-3"/></svg>
     <span class="sr">Open .torrent file</span>
   </label>
-  <button id="open-settings" class="icon-btn" title="Settings">
+  <button id="open-settings" class="icon-btn raised" title="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     <span class="sr">Settings</span>
   </button>
 </header>
 
-<div id="notice" role="alert" hidden></div>
-<div id="clip" class="banner" hidden>
-  <span>Download copied link? <span id="clip-link" class="link-text"></span></span>
-  <button id="clip-yes" class="primary">Download</button>
-  <button id="clip-no" class="icon-btn" title="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span class="sr">Dismiss</span></button>
-</div>
-<div id="update" class="banner" hidden>
-  <span id="update-text"></span>
-  <button id="update-get" class="primary">Get it</button>
-</div>
-<div id="sched" class="banner muted" hidden></div>
-<div id="power" class="banner warn" hidden>
-  <span id="power-text"></span>
-  <button id="power-cancel" class="primary">Cancel</button>
-</div>
-
-
-<main>
-  <ul id="list" aria-label="Downloads"></ul>
-  <div id="empty" hidden>
-    <p class="big">Nothing downloading</p>
-    <p>Paste a link or magnet above, drop a link or .torrent file here, or click a download in your browser with the extension installed.</p>
+<div class="banners">
+  <div id="notice" role="alert" hidden></div>
+  <div id="clip" class="banner" hidden>
+    <span>Download copied link? <span id="clip-link" class="link-text"></span></span>
+    <button id="clip-yes" class="primary">Download</button>
+    <button id="clip-no" class="icon-btn" title="Dismiss"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span class="sr">Dismiss</span></button>
   </div>
-</main>
-
-<section id="stats" aria-label="Speed and usage">
-  <div class="tiles">
-    <div class="tile hero"><span class="label">Download speed</span><span class="value" id="st-now">0 B/s</span></div>
-    <div class="tile"><span class="label">Time left (all)</span><span class="value" id="st-eta">–</span></div>
-    <div class="tile"><span class="label">Active</span><span class="value" id="st-active">0</span></div>
-    <div class="tile"><span class="label">Peak</span><span class="value" id="st-peak">0 B/s</span></div>
-    <div class="tile"><span class="label">Average</span><span class="value" id="st-avg">0 B/s</span></div>
-    <div class="tile"><span class="label">This session</span><span class="value" id="st-total">0 B</span></div>
-    <div class="tile"><span class="label">Disk free</span><span class="value" id="st-disk">–</span></div>
-    <div class="tile wide"><span class="label">Torrent sharing</span><span class="value" id="st-torrent">–</span></div>
+  <div id="update" class="banner" hidden>
+    <span id="update-text"></span>
+    <button id="update-get" class="primary">Get it</button>
   </div>
+  <div id="sched" class="banner muted" hidden></div>
+  <div id="install" class="banner" hidden>
+    <span>Install CepatSikitLah? Adds it to the Start menu and to Windows' Installed apps, no admin needed.</span>
+    <button id="install-yes" class="primary">Install</button>
+    <button id="install-no">Not now</button>
+  </div>
+  <div id="power" class="banner warn" hidden>
+    <span id="power-text"></span>
+    <button id="power-cancel" class="primary">Cancel</button>
+  </div>
+</div>
 
-  <div class="chart main-chart" data-chart="app">
-    <div class="chart-head">
-      <span class="chart-title">Downloads: CepatSikitLah speed, last 2 minutes</span>
-      <button class="linkish table-toggle" aria-pressed="false">Table</button>
+<div class="layout">
+  <!-- Left: the speedometer panel -->
+  <section id="speed-panel" class="raised" aria-label="Speed">
+    <div class="dial">
+      <svg id="gauge" viewBox="0 0 400 214" role="img" aria-label="Download speed gauge">
+        <path class="g-lip" d="M50,192 A150,150 0 0 1 350,192"/>
+        <path class="g-groove" d="M50,190 A150,150 0 0 1 350,190"/>
+        <path id="g-arc" class="g-arc" d="M50,190 A150,150 0 0 1 350,190" pathLength="100" stroke-dasharray="0 100"/>
+        <line id="g-needle" class="g-needle" x1="200" y1="190" x2="200" y2="72"/>
+        <circle class="g-knob-shade" cx="202" cy="192" r="16"/>
+        <circle class="g-knob-lip" cx="198" cy="188" r="16"/>
+        <circle class="g-knob" cx="200" cy="190" r="15"/>
+        <circle class="g-knob-dot" cx="200" cy="190" r="5"/>
+        <text id="g-t0" class="g-tick" x="40" y="212" text-anchor="middle">0</text>
+        <text id="g-t1" class="g-tick" x="72" y="66" text-anchor="middle"></text>
+        <text id="g-t2" class="g-tick" x="200" y="14" text-anchor="middle"></text>
+        <text id="g-t3" class="g-tick" x="328" y="66" text-anchor="middle"></text>
+        <text id="g-t4" class="g-tick" x="360" y="212" text-anchor="middle"></text>
+      </svg>
     </div>
-    <div class="plot"><svg role="img" aria-label="CepatSikitLah download speed over the last 2 minutes"></svg><div class="tip" hidden></div></div>
-    <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th></tr></thead><tbody></tbody></table></div>
-  </div>
-
-  <div class="chart" data-chart="net" id="net-chart">
-    <div class="chart-head">
-      <span class="chart-title">Internet: whole PC</span>
-      <span class="legend">
-        <span class="key"><i class="sw down"></i>Download <b id="net-down">0 B/s</b></span>
-        <span class="key"><i class="sw up"></i>Upload <b id="net-up">0 B/s</b></span>
-      </span>
-      <button class="linkish table-toggle" aria-pressed="false">Table</button>
+    <div class="readout"><span class="num" id="st-now">0</span><span class="unit" id="st-now-unit">B/s</span></div>
+    <div class="caption" id="st-torrent">no torrents running</div>
+    <div class="tiles">
+      <div class="tile inset"><span class="label">Time left</span><span class="value" id="st-eta">–</span></div>
+      <div class="tile inset"><span class="label">Active</span><span class="value" id="st-active">0</span></div>
+      <div class="tile inset"><span class="label">Peak</span><span class="value" id="st-peak">0 B/s</span></div>
+      <div class="tile inset"><span class="label">Average</span><span class="value" id="st-avg">0 B/s</span></div>
+      <div class="tile inset"><span class="label">This session</span><span class="value" id="st-total">0 B</span></div>
+      <div class="tile inset"><span class="label">Disk free</span><span class="value" id="st-disk">–</span></div>
     </div>
-    <div class="plot"><svg role="img" aria-label="Whole PC internet download and upload speed over the last 2 minutes"></svg><div class="tip" hidden></div></div>
-    <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th><th>Upload</th></tr></thead><tbody></tbody></table></div>
-  </div>
-</section>
+  </section>
+
+  <!-- Right: the queue, then the two graphs -->
+  <section class="queue" aria-label="Queue">
+    <div class="queue-head">
+      <h2>Queue</h2><span id="totals"></span>
+      <div class="bulk" role="group" aria-label="All downloads">
+        <button type="button" id="all-resume"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Start all</button>
+        <button type="button" id="all-pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>Pause all</button>
+        <button type="button" id="all-clear"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>Clear finished</button>
+        <button type="button" id="all-remove" class="danger"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Remove all</button>
+      </div>
+    </div>
+    <main>
+      <ul id="list" aria-label="Downloads"></ul>
+      <div id="empty" hidden>
+        <p class="big">Nothing downloading</p>
+        <p>Paste a link or magnet above, drop a link or .torrent file here, or click a download in your browser with the extension installed.</p>
+      </div>
+    </main>
+    <div class="charts">
+      <div class="chart inset" data-chart="app">
+        <div class="chart-head">
+          <span class="chart-title">Downloads, last 2 min</span>
+          <button class="linkish table-toggle" aria-pressed="false">Table</button>
+        </div>
+        <div class="plot"><svg role="img" aria-label="CepatSikitLah download speed over the last 2 minutes"></svg><div class="tip" hidden></div></div>
+        <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th></tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="chart inset" data-chart="net" id="net-chart">
+        <div class="chart-head">
+          <span class="chart-title">This PC</span>
+          <span class="legend">
+            <span class="key"><i class="sw down"></i>↓ <b id="net-down">0 B/s</b></span>
+            <span class="key"><i class="sw up"></i>↑ <b id="net-up">0 B/s</b></span>
+          </span>
+          <button class="linkish table-toggle" aria-pressed="false">Table</button>
+        </div>
+        <div class="plot"><svg role="img" aria-label="This PC: internet download and upload by all apps, over the last 2 minutes"></svg><div class="tip" hidden></div></div>
+        <div class="table-wrap" hidden><table><thead><tr><th>Time</th><th>Download</th><th>Upload</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+  </section>
+</div>
 
 <footer>
-  <span id="totals"></span>
+  <span class="cheer">Cepat sikit lah!</span>
   <label class="after">When all done:
     <select id="after" aria-label="When all downloads finish">
       <option value="">do nothing</option>
@@ -97,16 +141,16 @@
 
 <template id="row">
   <li>
+    <div class="ring" aria-hidden="true"><div class="ring-in"><span class="pct">0%</span></div></div>
     <div class="info">
       <div class="name"></div>
-      <div class="bar"><div class="fill"></div></div>
       <div class="meta"></div>
     </div>
     <div class="actions">
       <button class="icon-btn openfile" title="Open file" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M10 14 21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg><span class="sr">Open file</span></button>
       <button class="icon-btn relink" title="New link (if the old one expired)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span class="sr">New link</span></button>
       <button class="icon-btn files" title="Choose files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="sr">Choose files</span></button>
-      <button class="icon-btn toggle"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-pause" d="M9 5v14M15 5v14"/><path class="i-play" d="M8 5l11 7-11 7z"/></svg><span class="sr"></span></button>
+      <button class="icon-btn raised toggle"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-pause" d="M9 5v14M15 5v14"/><path class="i-play" d="M8 5l11 7-11 7z"/></svg><span class="sr"></span></button>
       <button class="icon-btn open" title="Show in folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg><span class="sr">Show in folder</span></button>
       <button class="icon-btn remove" title="Remove"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18"/></svg><span class="sr">Remove</span></button>
     </div>
@@ -143,12 +187,27 @@
       <label><input type="checkbox" value="6"> Sat</label>
       <label><input type="checkbox" value="0"> Sun</label>
     </fieldset>
+    <label class="check"><input id="s-ask" type="checkbox"> Ask where to save each download</label>
+    <small class="under">Shows the download dialog: name, folder, speed limit, checksum.</small>
+    <label class="check"><input id="s-scan" type="checkbox"> Scan finished downloads with Microsoft Defender</label>
     <label class="check"><input id="s-cat" type="checkbox"> Sort into folders by type</label>
     <small class="under">Video, Music, Documents, Programs, Compressed and Images inside the download folder.</small>
     <label class="check"><input id="s-auto" type="checkbox"> Start with Windows (in the tray)</label>
+    <label class="check"><input id="s-resume" type="checkbox"> Continue unfinished downloads when the app opens</label>
+    <small class="under">Off: they wait, paused, until you press Start.</small>
+    <fieldset class="video-tools">
+      <legend>Video downloads (YouTube and others)</legend>
+      <p id="vt-status" class="hint">Checking…</p>
+      <button type="button" id="vt-install">Install yt-dlp and ffmpeg</button>
+      <small>Paste a video page link, or right-click a video page in your browser and pick "Download with CepatSikitLah". Uses the free yt-dlp tool, installed with Windows' winget. Only download videos you have the right to: that's your responsibility.</small>
+    </fieldset>
     <label>Proxy
       <input id="s-proxy" type="text" placeholder="Empty = use the Windows proxy" spellcheck="false">
-      <small>Or <code>none</code>, or like <code>http://host:8080</code> or <code>socks5://host:1080</code>. Torrents don't use it.</small>
+      <small>Or <code>none</code>, or like <code>http://host:8080</code> or <code>socks5://host:1080</code>. Proxy scripts set in Windows work too. Torrents use it for trackers; their connections to other people go direct.</small>
+    </label>
+    <label>Share torrents after downloading
+      <input id="s-seed" type="number" min="0" max="100" step="0.1" required>
+      <small>0 stops as soon as it's downloaded. 1 gives back as much as you took (fair). Sharing doesn't use a download slot.</small>
     </label>
     <p class="error" id="s-error" hidden></p>
     <div class="buttons">
@@ -179,6 +238,39 @@
     <div class="buttons">
       <button value="cancel" formnovalidate>Cancel</button>
       <button value="save" class="primary" id="f-save">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="addbox">
+  <form method="dialog" id="addbox-form">
+    <h2>Download</h2>
+    <p class="hint link-line" id="ab-link"></p>
+    <label>File name
+      <input id="ab-name" type="text" spellcheck="false" autocomplete="off">
+    </label>
+    <label>Save to
+      <span class="row"><input id="ab-dir" type="text" spellcheck="false"><button type="button" id="ab-browse">Browse…</button></span>
+    </label>
+    <p class="ab-size"><span>Size</span> <b id="ab-size">checking…</b></p>
+    <p class="hint" id="ab-video" hidden>Video download (YouTube and other sites) using yt-dlp. Only download videos you have the right to: that's your responsibility.</p>
+    <details>
+      <summary>More options</summary>
+      <label>Speed limit for this download (KB/s)
+        <input id="ab-limit" type="number" min="0" max="10000000" value="0">
+        <small>0 means no extra limit.</small>
+      </label>
+      <label>SHA-256 checksum (optional)
+        <input id="ab-sha" type="text" spellcheck="false" autocomplete="off" placeholder="Paste it from the website">
+        <small>When it finishes, the file is checked against this, so a corrupted or tampered file is caught.</small>
+      </label>
+    </details>
+    <label class="check"><input id="ab-noask" type="checkbox"> Don't ask again (change it in Settings)</label>
+    <p class="error" id="ab-error" hidden></p>
+    <div class="buttons">
+      <button value="cancel" type="button" id="ab-cancel">Cancel</button>
+      <button type="button" id="ab-later">Download later</button>
+      <button type="button" class="primary" id="ab-start">Start</button>
     </div>
   </form>
 </dialog>

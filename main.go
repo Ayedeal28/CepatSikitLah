@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +62,17 @@ func main() {
 		fatal(err)
 	}
 	dataDir := filepath.Join(cfg, "CepatSikitLah")
+	// Run from Windows' "Installed apps": uninstall, then exit without opening the app.
+	if slices.Contains(os.Args[1:], "--uninstall") {
+		uninstall(dataDir)
+		return
+	}
+	// Started by the installer: wait for the copy that installed us to quit (only one runs).
+	if i := slices.Index(os.Args, "--wait-pid"); i > 0 && i+1 < len(os.Args) {
+		if pid, err := strconv.Atoi(os.Args[i+1]); err == nil {
+			waitForPID(pid)
+		}
+	}
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {
 		fatal(err)
 	}
@@ -78,6 +90,7 @@ func main() {
 	a := &app{m: m}
 	m.OnFinished = a.notify
 	m.OnPower = power
+	m.OnPending = func(manager.Item) { a.show() } // the download dialog needs the window
 	refreshAutostart()
 	mux := api.New(m, a.status)
 	a.windowRoutes(mux)
@@ -101,11 +114,11 @@ func main() {
 	assets, _ := fs.Sub(frontend, "frontend")
 	err = wails.Run(&options.App{
 		Title:             "CepatSikitLah Downloader",
-		Width:             860,
-		Height:            560,
-		MinWidth:          520,
-		MinHeight:         360,
-		BackgroundColour:  &options.RGBA{R: 250, G: 250, B: 249, A: 255},
+		Width:             1120,
+		Height:            740,
+		MinWidth:          640,
+		MinHeight:         480,
+		BackgroundColour:  &options.RGBA{R: 230, G: 233, B: 239, A: 255}, // the theme's base color
 		AssetServer:       &assetserver.Options{Assets: assets, Handler: mux},
 		HideWindowOnClose: true,                                     // closing hides to the tray; downloads keep going
 		StartHidden:       slices.Contains(os.Args[1:], "--hidden"), // started with Windows
@@ -188,7 +201,7 @@ func (a *app) tray() {
 func (a *app) status() map[string]any {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	out := map[string]any{"version": version, "listenError": a.listenErr, "clipboard": a.clip, "autostart": autostart()}
+	out := map[string]any{"version": version, "listenError": a.listenErr, "clipboard": a.clip, "autostart": autostart(), "installed": installed()}
 	if a.update != nil {
 		out["update"] = a.update
 	}
@@ -206,6 +219,25 @@ func (a *app) windowRoutes(mux *http.ServeMux) {
 			return
 		}
 		reply(w, map[string]string{"dir": dir})
+	})
+	// Install: copy to Programs, Start menu shortcut, "Installed apps" entry, then reopen
+	// from the installed copy.
+	mux.HandleFunc("POST /api/install", func(w http.ResponseWriter, r *http.Request) {
+		target, err := install()
+		if err != nil {
+			log.Printf("install: %v", err)
+			replyErr(w, err)
+			return
+		}
+		reply(w, map[string]string{"path": target})
+		go func() {
+			time.Sleep(500 * time.Millisecond) // let the reply reach the window
+			if err := relaunch(target); err != nil {
+				log.Printf("relaunch: %v", err)
+				return
+			}
+			wruntime.Quit(a.ctx)
+		}()
 	})
 	mux.HandleFunc("POST /api/autostart", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {

@@ -1,7 +1,7 @@
 # make        -> builds CepatSikitLah.exe (the desktop app)
 # make cli    -> builds csl.exe (command-line version)
 # make test   -> runs all tests
-# make icons  -> redraws the icon files from build/icongen
+# make icons  -> redraws the icons (build/icongen) and embeds them in the .exe (build/winres)
 
 # Pure Go build: no C compiler needed.
 export CGO_ENABLED = 0
@@ -20,3 +20,4 @@ test:
 
 icons:
 	go run ./build/icongen
+	go run ./build/winres

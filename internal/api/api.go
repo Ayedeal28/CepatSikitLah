@@ -16,6 +16,7 @@ import (
 	"github.com/Ayedeal28/CepatSikitLah/internal/engine"
 	"github.com/Ayedeal28/CepatSikitLah/internal/manager"
 	"github.com/Ayedeal28/CepatSikitLah/internal/sysstat"
+	"github.com/Ayedeal28/CepatSikitLah/internal/video"
 )
 
 // Addr is where the browser extension finds the app. Loopback only: never reachable from the network.
@@ -76,6 +77,70 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 		reply(w, map[string]bool{"ok": true})
 	})
 
+	// The download dialog's answer for a pending download.
+	mux.HandleFunc("POST /api/confirm", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID string `json:"id"`
+			manager.Choice
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := m.Confirm(req.ID, req.Choice); err != nil {
+			status := http.StatusBadRequest
+			if errors.Is(err, manager.ErrNotFound) {
+				status = http.StatusNotFound
+			}
+			fail(w, status, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
+	})
+
+	// Video tools: is yt-dlp (and ffmpeg, for best quality) there?
+	mux.HandleFunc("GET /api/video-tools", func(w http.ResponseWriter, r *http.Request) {
+		exe, err := video.Find(m.Settings().YtDlp)
+		reply(w, map[string]any{"ytdlp": exe, "found": err == nil, "ffmpeg": err == nil && video.HasFFmpeg(exe)})
+	})
+	// Opens a console that installs yt-dlp and ffmpeg with Windows' own package manager
+	// (winget), so the user sees and answers its prompts. Nothing installs silently.
+	mux.HandleFunc("POST /api/video-install", func(w http.ResponseWriter, r *http.Request) {
+		if err := video.OpenInstaller(); err != nil {
+			fail(w, http.StatusInternalServerError, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
+	})
+
+	// Bulk actions from the queue header. Window-only, like everything except ping and add.
+	mux.HandleFunc("POST /api/all", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Action string `json:"action"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		var err error
+		switch req.Action {
+		case "pause":
+			m.PauseAll()
+		case "resume":
+			m.ResumeAll()
+		case "clear-finished":
+			err = m.RemoveAll(true)
+		case "remove-all":
+			err = m.RemoveAll(false)
+		default:
+			fail(w, http.StatusBadRequest, errors.New("unknown action"))
+			return
+		}
+		if err != nil {
+			fail(w, http.StatusInternalServerError, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
+	})
+
 	mux.HandleFunc("POST /api/after", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Action string `json:"action"`
@@ -119,6 +184,8 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			Check bool `json:"check"`
 			// Batch expands a pattern like photo[001-100].jpg into many downloads.
 			Batch bool `json:"batch"`
+			// Quiet adds without the download dialog (used by "import links from a file").
+			Quiet bool `json:"quiet"`
 		}
 		if !decode(w, r, &req) {
 			return
@@ -159,7 +226,11 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 				return
 			}
 		}
-		it, err := m.Add(req.URL, header)
+		add := m.Ask
+		if req.Quiet {
+			add = m.Add
+		}
+		it, err := add(req.URL, header)
 		if err != nil {
 			fail(w, addStatus(err), err)
 			return
@@ -173,7 +244,7 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 			fail(w, http.StatusRequestEntityTooLarge, errors.New(".torrent file is too big"))
 			return
 		}
-		it, err := m.AddTorrentFile(data)
+		it, err := m.AskTorrentFile(data)
 		if err != nil {
 			fail(w, http.StatusBadRequest, err)
 			return
