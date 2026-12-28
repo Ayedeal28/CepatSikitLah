@@ -83,6 +83,14 @@ type Item struct {
 	SHA256  string `json:"sha256,omitempty"`
 	Note    string `json:"note,omitempty"` // what it's doing right now besides downloading ("Scanning...")
 
+	// Safety (see safety.go).
+	Programs []string `json:"programs,omitempty"` // torrents: programs inside, for the warning before starting
+	Warnings []string `json:"warnings,omitempty"` // filled in by List for the download dialog
+	Fetched  bool     `json:"fetched,omitempty"`  // fully downloaded; only the safety checks are left
+	Blocked  bool     `json:"blocked,omitempty"`  // a safety check stopped it: the user decides (Unblock)
+	Unsafe   string   `json:"unsafe,omitempty"`   // kept despite this warning
+	Scanned  bool     `json:"scanned,omitempty"`  // an antivirus scan found nothing
+
 	header   http.Header // Cookie/Referer from the browser; on disk only encrypted (Auth)
 	cancel   context.CancelFunc
 	done     chan struct{} // closed when the running download has fully stopped
@@ -401,6 +409,9 @@ func (m *Manager) List() []Item {
 	for i := len(m.items) - 1; i >= 0; i-- {
 		it := *m.items[i]
 		it.Torrent, it.Auth = nil, "" // big, or secret: the window needs neither
+		if it.Status == Pending {
+			it.Warnings, _ = risks(&it, it.Name)
+		}
 		out = append(out, it)
 	}
 	return out
@@ -501,6 +512,11 @@ func (m *Manager) addTorrent(data []byte, ask bool) (Item, error) {
 	}
 	it := &Item{ID: newID(), Kind: KindTorrent, Torrent: data, Name: engine.SafeName(info.BestName()),
 		Size: info.TotalLength(), Status: Queued, Added: time.Now(), Hash: mi.HashInfoBytes().HexString()}
+	for _, f := range info.UpvertedFiles() {
+		if name := filepath.Base(f.DisplayPath(&info)); isProgram(name) && len(it.Programs) < 3 {
+			it.Programs = append(it.Programs, engine.SafeName(name))
+		}
+	}
 	return m.insert(it, ask)
 }
 
@@ -544,8 +560,8 @@ func (m *Manager) insert(it *Item, ask bool) (Item, error) {
 	if m.activeLocked(it.URL, it.Hash) {
 		return Item{}, ErrDuplicate
 	}
-	if ask && !m.settings.SkipAddDialog {
-		it.Status = Pending
+	if _, sure := risks(it, it.Name); ask && (sure || !m.settings.SkipAddDialog) {
+		it.Status = Pending // risky ones always ask, even with the dialog turned off
 	}
 	m.items = append(m.items, it)
 	m.saveLocked()
@@ -562,6 +578,11 @@ func (m *Manager) insert(it *Item, ask bool) (Item, error) {
 // describe fills in a pending download's real name and size (asking the server or yt-dlp),
 // so the download dialog shows them while the user decides.
 func (m *Manager) describe(it *Item) {
+	defer func() {
+		if r := recover(); r != nil { // only the name and size are missing then
+			log.Printf("describe %s crashed: %v\n%s", it.ID, r, debug.Stack())
+		}
+	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	m.mu.Lock()
@@ -596,6 +617,7 @@ type Choice struct {
 	LimitKB int64  `json:"limitKB"` // speed cap for this download, 0 = none
 	SHA256  string `json:"sha256"`  // expected checksum, "" = don't check
 	Start   bool   `json:"start"`   // start now, or keep it paused for later
+	Sure    bool   `json:"sure"`    // the user saw the risks and wants it anyway
 }
 
 // Confirm applies the download dialog to a pending download and starts or parks it.
@@ -624,13 +646,16 @@ func (m *Manager) Confirm(id string, c Choice) error {
 	if it.Status != Pending {
 		return errors.New("this download was already started")
 	}
+	name := it.Name
+	if c.Name != "" {
+		name = engine.SafeName(c.Name)
+	}
+	if warnings, sure := risks(it, name); sure && !c.Sure {
+		return &RiskError{warnings}
+	}
 	it.LimitKB, it.SHA256 = c.LimitKB, c.SHA256
 	switch it.Kind {
 	case KindHTTP:
-		name := it.Name
-		if c.Name != "" {
-			name = engine.SafeName(c.Name)
-		}
 		dir := c.Dir
 		if dir == "" {
 			dir = m.dirForLocked(name)
@@ -660,38 +685,6 @@ func isSHA256(s string) bool {
 		}
 	}
 	return true
-}
-
-// ErrChecksum is returned when a finished file doesn't match the SHA-256 the user gave.
-var ErrChecksum = errors.New("the finished file doesn't match the SHA-256 you gave: it may be corrupted or tampered with. Don't open it; download it again")
-
-// afterDownload runs the safety checks on a finished download before it counts as done:
-// the checksum (if the user gave one) and a Microsoft Defender scan (unless turned off).
-func (m *Manager) afterDownload(ctx context.Context, it *Item, path string) error {
-	m.mu.Lock()
-	want, skipScan := it.SHA256, m.settings.SkipScan
-	m.mu.Unlock()
-	note := func(s string) { m.mu.Lock(); it.Note, it.Speed = s, 0; m.mu.Unlock() }
-	defer note("")
-	if want != "" {
-		if fi, err := os.Stat(path); err == nil && !fi.IsDir() {
-			note("Checking the checksum...")
-			got, err := fileSHA256(ctx, path)
-			if err != nil {
-				return err
-			}
-			if got != want {
-				return ErrChecksum
-			}
-		}
-	}
-	if !skipScan {
-		note("Scanning for viruses...")
-		if err := scan(ctx, path); err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func fileSHA256(ctx context.Context, path string) (string, error) {
@@ -735,6 +728,9 @@ func (m *Manager) runVideo(ctx context.Context, it *Item) error {
 	}
 	m.mu.Unlock()
 
+	if path, ok := m.fetched(it); ok {
+		return m.afterDownload(ctx, it, path)
+	}
 	exe, err := video.Find(ytdlp)
 	if err != nil {
 		return err
@@ -853,6 +849,9 @@ func (m *Manager) Resume(id string) error {
 	if it == nil {
 		return ErrNotFound
 	}
+	if it.Blocked {
+		return ErrBlocked
+	}
 	if it.Status == Paused || it.Status == Failed {
 		it.Status, it.Error = Queued, ""
 		it.retries, it.retryAt = 0, time.Time{} // a manual resume starts the retry count over
@@ -873,7 +872,7 @@ func (m *Manager) PauseAll() {
 
 // ResumeAll starts every paused or failed download again.
 func (m *Manager) ResumeAll() {
-	for _, id := range m.ids(func(it *Item) bool { return it.Status == Paused || it.Status == Failed }) {
+	for _, id := range m.ids(func(it *Item) bool { return (it.Status == Paused || it.Status == Failed) && !it.Blocked }) {
 		m.Resume(id)
 	}
 }
@@ -1071,6 +1070,10 @@ func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 		}
 	}()
 
+	if antivirusError(err) {
+		err = ErrThreat
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	defer close(done) // this run's own channel, never a newer run's
@@ -1087,14 +1090,13 @@ func (m *Manager) run(ctx context.Context, it *Item, done chan struct{}) {
 		it.Error = fmt.Sprintf("%s Retrying automatically (%d of %d)...", friendly(err), it.retries, maxRetries)
 	case err != nil:
 		log.Printf("download %s (%s) failed: %v", it.ID, it.URL, err)
-		it.Status, it.Error = Failed, friendly(err)
+		it.Status, it.Error, it.Blocked = Failed, friendly(err), blocks(err)
 	case it.Status == Seeding:
 		// Finished sharing. It was marked, announced and counted as done when it finished downloading.
 		it.Status = Done
 	default:
 		it.Status, it.Done, it.Error, it.retries = Done, max(it.Size, it.Done), "", 0
 		it.Auth, it.header = "", nil // the login is no longer needed: don't keep it
-		markFromInternet(it.Path, it.URL)
 		if m.OnFinished != nil {
 			go m.OnFinished(*it)
 		}
@@ -1158,7 +1160,7 @@ func friendly(err error) string {
 	case errors.Is(err, os.ErrPermission):
 		return "No permission to write to the download folder."
 	case errors.Is(err, engine.ErrNoSpace), errors.Is(err, engine.ErrWebPage), errors.Is(err, engine.ErrInsecureRedirect),
-		errors.Is(err, ErrChecksum), errors.Is(err, ErrThreat), errors.Is(err, video.ErrNoYtDlp):
+		blocks(err), errors.Is(err, video.ErrNoYtDlp):
 		return capitalize(err.Error())
 	case errors.As(err, &uerr):
 		return uerr.Err.Error() // drop the `Get "https://...":` prefix, the link is already shown
@@ -1189,6 +1191,9 @@ func (m *Manager) progress(it *Item, done, size, speed int64) {
 }
 
 func (m *Manager) runHTTP(ctx context.Context, it *Item) error {
+	if path, ok := m.fetched(it); ok {
+		return m.afterDownload(ctx, it, path)
+	}
 	m.mu.Lock()
 	path, header, conns, client := it.Path, it.header, m.settings.Connections, m.client
 	var itemLimiter *rate.Limiter
@@ -1279,7 +1284,7 @@ func (m *Manager) Refresh(ctx context.Context, id, newURL string) error {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
-	if it.Kind != KindHTTP || it.Status == Done {
+	if it.Kind != KindHTTP || it.Status == Done || it.Fetched {
 		m.mu.Unlock()
 		return errors.New("only unfinished normal downloads can get a new link")
 	}
@@ -1759,7 +1764,6 @@ func (m *Manager) share(ctx context.Context, it *Item, t *torrent.Torrent, size 
 		return nil
 	}
 	it.Status, it.Done, it.Speed, it.Error = Seeding, size, 0, ""
-	markFromInternet(it.Path, it.URL)
 	if m.OnFinished != nil {
 		go m.OnFinished(*it)
 	}

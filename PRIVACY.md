@@ -14,5 +14,7 @@ authors or to any third party.
 - **Update check:** once at startup, the app asks GitHub
   (`api.github.com/repos/Ayedeal28/CepatSikitLah/releases/latest`) whether a newer version
   exists. No personal information is sent with that request.
+- **VirusTotal:** only when you press a file's shield button, the app opens VirusTotal in your
+  browser with that file's SHA-256 fingerprint in the address. The file itself is never sent.
 - **Downloads and torrents** connect to the servers and peers needed to download what you
   asked for. As with any torrent client, peers can see your IP address while a torrent runs.

@@ -96,7 +96,7 @@ func main() {
 	a.windowRoutes(mux)
 
 	// The extension talks to this loopback port; the window uses the same routes in-process.
-	srv := &http.Server{Handler: api.Guard(mux), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Handler: api.Guard(api.Recover(mux)), ReadHeaderTimeout: 10 * time.Second}
 	if ln, err := net.Listen("tcp", api.Addr); err != nil {
 		a.listenErr = "Browser extension can't connect: port 52880 is in use by another program."
 		log.Printf("listen %s: %v", api.Addr, err)
@@ -119,7 +119,7 @@ func main() {
 		MinWidth:          640,
 		MinHeight:         480,
 		BackgroundColour:  &options.RGBA{R: 230, G: 233, B: 239, A: 255}, // the theme's base color
-		AssetServer:       &assetserver.Options{Assets: assets, Handler: mux},
+		AssetServer:       &assetserver.Options{Assets: assets, Handler: api.Recover(mux)},
 		HideWindowOnClose: true,                                     // closing hides to the tray; downloads keep going
 		StartHidden:       slices.Contains(os.Args[1:], "--hidden"), // started with Windows
 		OnStartup: func(ctx context.Context) {
@@ -130,6 +130,7 @@ func main() {
 				log.Printf("notifications unavailable: %v", err)
 			}
 			wruntime.OnNotificationResponse(ctx, func(wruntime.NotificationResult) { a.show() })
+			guardFocus()
 			go a.tray()
 			go a.watchClipboard()
 			go a.checkUpdate()

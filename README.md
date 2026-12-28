@@ -6,7 +6,7 @@
 
 Paste a link, a magnet or a YouTube page and press GO. Files are split over several connections so they come down faster, and you can pause, close the app and carry on tomorrow.
 
-It also does torrents, speed limits, night-time schedules, and shutting down the PC when everything is done. New downloads get scanned by Defender.
+It also does torrents, speed limits, night-time schedules, and shutting down the PC when everything is done. New downloads get scanned by Defender, and risky files ask you twice.
 
 ## Install
 

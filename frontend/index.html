@@ -5,6 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:">
 <title>CepatSikitLah Downloader</title>
+<script src="theme.js"></script>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
@@ -24,6 +25,10 @@
     <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8z"/><path d="M14 3v5h5M12 11v6M9 14l3 3 3-3"/></svg>
     <span class="sr">Open .torrent file</span>
   </label>
+  <button id="theme" class="icon-btn raised theme">
+    <svg viewBox="0 0 24 24" aria-hidden="true"><g class="i-sun"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.4 1.4M17.6 17.6 19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></g><path class="i-moon" d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5z"/></svg>
+    <span class="sr"></span>
+  </button>
   <button id="open-settings" class="icon-btn raised" title="Settings">
     <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     <span class="sr">Settings</span>
@@ -88,8 +93,16 @@
   <!-- Right: the queue, then the two graphs -->
   <section class="queue" aria-label="Queue">
     <div class="queue-head">
+      <input type="checkbox" id="sel-all" class="pick" title="Select all (Ctrl+A)" aria-label="Select all downloads">
       <h2>Queue</h2><span id="totals"></span>
-      <div class="bulk" role="group" aria-label="All downloads">
+      <div class="bulk" id="bulk-sel" role="group" aria-label="Selected downloads" hidden>
+        <span id="sel-count" role="status"></span>
+        <button type="button" id="sel-resume"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Resume</button>
+        <button type="button" id="sel-pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>Pause</button>
+        <button type="button" id="sel-remove" class="danger"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>Remove</button>
+        <button type="button" id="sel-clear" title="Clear selection (Esc)">Cancel</button>
+      </div>
+      <div class="bulk" id="bulk-all" role="group" aria-label="All downloads">
         <button type="button" id="all-resume"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5l11 7-11 7z"/></svg>Start all</button>
         <button type="button" id="all-pause"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5v14M15 5v14"/></svg>Pause all</button>
         <button type="button" id="all-clear"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>Clear finished</button>
@@ -141,6 +154,7 @@
 
 <template id="row">
   <li>
+    <input type="checkbox" class="pick" title="Select (Shift+click for a range)">
     <div class="ring" aria-hidden="true"><div class="ring-in"><span class="pct">0%</span></div></div>
     <div class="info">
       <div class="name"></div>
@@ -148,6 +162,8 @@
     </div>
     <div class="actions">
       <button class="icon-btn openfile" title="Open file" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3h7v7M10 14 21 3M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/></svg><span class="sr">Open file</span></button>
+      <button class="icon-btn vt" title="Look it up on VirusTotal (70+ virus scanners). Opens your browser; only the file's fingerprint is sent, not the file." hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 3v6c0 4.5-3.2 7.8-8 9-4.8-1.2-8-4.5-8-9V6zM8.5 12l2.5 2.5 4.5-5"/></svg><span class="sr">Look it up on VirusTotal</span></button>
+      <button class="icon-btn raised decide" title="Safety warning: decide what to do" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4 2.5 20h19zM12 10v4M12 17v.01"/></svg><span class="sr">Safety warning: decide what to do</span></button>
       <button class="icon-btn relink" title="New link (if the old one expired)" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg><span class="sr">New link</span></button>
       <button class="icon-btn files" title="Choose files" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6h11M9 12h11M9 18h11M4 6l1 1 2-2M4 12l1 1 2-2M4 18l1 1 2-2"/></svg><span class="sr">Choose files</span></button>
       <button class="icon-btn raised toggle"><svg viewBox="0 0 24 24" aria-hidden="true"><path class="i-pause" d="M9 5v14M15 5v14"/><path class="i-play" d="M8 5l11 7-11 7z"/></svg><span class="sr"></span></button>
@@ -219,12 +235,37 @@
 
 <dialog id="confirm-remove">
   <form method="dialog">
-    <h2>Remove download?</h2>
+    <h2 id="r-title"></h2>
     <p id="r-name"></p>
     <div class="buttons">
       <button value="cancel">Cancel</button>
-      <button value="delete" class="danger">Remove and delete file</button>
+      <button value="delete" class="danger" id="r-delete"></button>
       <button value="keep" class="primary">Remove from list</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="sure">
+  <form method="dialog">
+    <h2 id="sure-title"></h2>
+    <p class="ask-text" id="sure-text"></p>
+    <div class="buttons">
+      <button value="cancel" class="primary">No, go back</button>
+      <button value="yes" class="danger" id="sure-yes"></button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="blocked">
+  <form method="dialog">
+    <h2>This download may be dangerous</h2>
+    <p class="hint link-line" id="bl-name"></p>
+    <p class="warn-box" id="bl-why"></p>
+    <div class="buttons">
+      <button value="cancel">Decide later</button>
+      <button value="keep" class="danger">Keep it anyway</button>
+      <button value="again">Download again</button>
+      <button value="delete" class="primary">Delete it</button>
     </div>
   </form>
 </dialog>
@@ -253,6 +294,7 @@
       <span class="row"><input id="ab-dir" type="text" spellcheck="false"><button type="button" id="ab-browse">Browse…</button></span>
     </label>
     <p class="ab-size"><span>Size</span> <b id="ab-size">checking…</b></p>
+    <p class="warn-box" id="ab-warn" role="alert" hidden></p>
     <p class="hint" id="ab-video" hidden>Video download (YouTube and other sites) using yt-dlp. Only download videos you have the right to: that's your responsibility.</p>
     <details>
       <summary>More options</summary>

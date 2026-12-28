@@ -1,3 +1,5 @@
+//go:build windows
+
 // Package sysstat reads computer-wide numbers (internet use from all apps) for the window's graphs.
 package sysstat
 

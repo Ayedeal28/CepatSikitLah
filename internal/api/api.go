@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -88,8 +90,11 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 		}
 		if err := m.Confirm(req.ID, req.Choice); err != nil {
 			status := http.StatusBadRequest
+			var risk *manager.RiskError
 			if errors.Is(err, manager.ErrNotFound) {
 				status = http.StatusNotFound
+			} else if errors.As(err, &risk) {
+				status = http.StatusPreconditionRequired // the window asks "are you sure?"
 			}
 			fail(w, status, err)
 			return
@@ -272,6 +277,25 @@ func New(m *manager.Manager, status func() map[string]any) *http.ServeMux {
 	mux.HandleFunc("POST /api/pause", byID(func(req idRequest) error { return m.Pause(req.ID) }))
 	mux.HandleFunc("POST /api/resume", byID(func(req idRequest) error { return m.Resume(req.ID) }))
 	mux.HandleFunc("POST /api/remove", byID(func(req idRequest) error { return m.Remove(req.ID, req.DeleteFiles) }))
+	// A download a safety check stopped: keep the file anyway, or download it again.
+	mux.HandleFunc("POST /api/keep", byID(func(req idRequest) error { return m.Unblock(req.ID, true) }))
+	mux.HandleFunc("POST /api/redownload", byID(func(req idRequest) error { return m.Unblock(req.ID, false) }))
+	// Opens VirusTotal's page for a finished file. Only its SHA-256 goes there, never the file.
+	mux.HandleFunc("POST /api/virustotal", func(w http.ResponseWriter, r *http.Request) {
+		var req idRequest
+		if !decode(w, r, &req) {
+			return
+		}
+		sum, err := m.FileHash(r.Context(), req.ID)
+		if err == nil {
+			err = openFile("https://www.virustotal.com/gui/file/" + sum)
+		}
+		if err != nil {
+			fail(w, http.StatusBadRequest, err)
+			return
+		}
+		reply(w, map[string]bool{"ok": true})
+	})
 	mux.HandleFunc("POST /api/open-file", byID(func(req idRequest) error {
 		p, err := m.FinishedPath(req.ID)
 		if err != nil {
@@ -348,6 +372,20 @@ func fail(w http.ResponseWriter, status int, err error) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+}
+
+// Recover turns a crash while handling one request into an error message, so a bug there
+// can't close the app and its running downloads.
+func Recover(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if e := recover(); e != nil {
+				log.Printf("%s %s crashed: %v\n%s", r.Method, r.URL.Path, e, debug.Stack())
+				fail(w, http.StatusInternalServerError, errors.New("something went wrong inside the app (details are in app.log)"))
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 // Guard protects the loopback port from web pages. Any site you visit can make your

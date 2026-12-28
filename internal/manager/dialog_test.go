@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -154,7 +153,11 @@ func TestDefenderScanCleanFile(t *testing.T) {
 	}
 	p := filepath.Join(t.TempDir(), "clean.txt")
 	os.WriteFile(p, []byte("just some text"), 0o644)
-	if err := scan(context.Background(), p); errors.Is(err, ErrThreat) {
-		t.Fatal("a clean file was reported as a threat")
+	if _, err := scan(context.Background(), p); err != nil {
+		t.Fatalf("a clean file: %v", err)
+	}
+	// Defender fails with the same exit code as "threat found"; that must not blame the file.
+	if scanned, err := scan(context.Background(), p+".missing"); scanned || err != nil {
+		t.Fatalf("a scan that failed: scanned=%v err=%v", scanned, err)
 	}
 }

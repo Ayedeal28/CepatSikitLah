@@ -21,7 +21,7 @@ async function api(path, body) {
     throw new Error("Can't reach the app: " + e.message);
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || res.statusText);
+  if (!res.ok) throw Object.assign(new Error(data.error || res.statusText), { status: res.status });
   return data;
 }
 
@@ -50,6 +50,10 @@ function notice(msg, sticky) {
   if (msg && !sticky) noticeTimer = setTimeout(() => (n.hidden = true), 6000);
 }
 
+// Safety net: a mistake in this page shows a message instead of a button silently doing nothing.
+addEventListener("error", (e) => notice("Something went wrong: " + e.message));
+addEventListener("unhandledrejection", (e) => notice("Something went wrong: " + (e.reason?.message || e.reason)));
+
 async function act(fn) {
   try {
     await fn();
@@ -64,7 +68,7 @@ function metaText(it) {
   if (it.note) return it.note; // "Scanning for viruses..." and other finishing steps
   switch (it.status) {
     case "pending": return "waiting for your OK";
-    case "done": return size(it.size) + " · done";
+    case "done": return size(it.size) + " · done" + (it.unsafe ? " · kept despite a safety warning" : it.scanned ? " · no threats found" : "");
     case "seeding": return `${size(it.size)} · done · sharing ↑ ${size(it.speed)}/s · gave back ${size(it.uploaded || 0)}`;
     case "error": return "Error: " + it.error;
     case "queued":
@@ -87,10 +91,21 @@ function makeRow(id) {
     act(() => api(running ? "/api/pause" : "/api/resume", { id }));
   };
   li.querySelector(".open").onclick = () => act(() => api("/api/open", { id }));
-  li.querySelector(".openfile").onclick = () => act(() => api("/api/open-file", { id }));
+  li.querySelector(".openfile").onclick = async () => {
+    const it = lastList.find((x) => x.id === id);
+    if (it?.unsafe && !(await sure("Open this file?", it.name + "\n\nYou kept it despite this warning:\n" + it.unsafe, "Open it anyway"))) return;
+    act(() => api("/api/open-file", { id }));
+  };
+  li.querySelector(".vt").onclick = () => act(async () => {
+    notice("Working out the file's fingerprint…", true);
+    await api("/api/virustotal", { id });
+    notice("Opened VirusTotal in your browser. \"No matches found\" means nobody has checked this file there yet.");
+  });
+  li.querySelector(".decide").onclick = () => openBlocked(id);
   li.querySelector(".relink").onclick = () => openRelink(id);
   li.querySelector(".files").onclick = () => openFiles(id);
-  li.querySelector(".remove").onclick = () => askRemove(id);
+  li.querySelector(".remove").onclick = () => askRemove([id]);
+  li.querySelector(".pick").onclick = (e) => pick(id, e.target.checked, e.shiftKey);
   li.querySelector(".name").onclick = () => { const it = lastList.find((x) => x.id === id); if (it && it.status === "pending") openAddbox(it); };
   return li;
 }
@@ -109,14 +124,18 @@ function render(items) {
     // textContent only: names come from servers and torrents, never trust them as HTML.
     li.querySelector(".name").textContent = it.name || it.url;
     li.querySelector(".name").title = it.path || it.url;
+    li.querySelector(".pick").setAttribute("aria-label", "Select " + (it.name || it.url));
     li.querySelector(".meta").textContent = metaText(it);
     const pct = it.status === "done" || it.status === "seeding" ? 100 : it.size > 0 ? Math.min(100, (it.done / it.size) * 100) : 0;
     li.style.setProperty("--p", pct.toFixed(1)); // drives the progress ring
     li.querySelector(".pct").textContent = Math.floor(pct) + "%";
     li.querySelector(".files").hidden = !(it.files && it.files.length > 1);
     li.querySelector(".openfile").hidden = it.status !== "done";
+    li.querySelector(".vt").hidden = it.status !== "done" || it.kind === "torrent";
+    li.querySelector(".decide").hidden = !it.blocked;
+    li.classList.toggle("blocked", !!it.blocked);
     // A new link helps when the old one stopped working: paused, failed, or waiting to retry.
-    li.querySelector(".relink").hidden = !(it.kind === "http" &&
+    li.querySelector(".relink").hidden = !(it.kind === "http" && !it.fetched &&
       (it.status === "paused" || it.status === "error" || (it.status === "queued" && it.error)));
     const running = it.status === "downloading" || it.status === "queued" || it.status === "seeding";
     const t = li.querySelector(".toggle");
@@ -125,15 +144,16 @@ function render(items) {
     t.querySelector(".sr").textContent = t.title;
   });
   for (const [id, li] of rows) {
-    if (!seen.has(id)) { li.remove(); rows.delete(id); }
+    if (!seen.has(id)) { li.remove(); rows.delete(id); selected.delete(id); }
   }
   $("#empty").hidden = items.length > 0;
   // Bulk buttons only work when there's something for them to act on.
   const has = (...st) => items.some((x) => st.includes(x.status));
-  $("#all-resume").disabled = !has("paused", "error");
+  $("#all-resume").disabled = !items.some(canResume);
   $("#all-pause").disabled = !has("downloading", "queued", "seeding");
   $("#all-clear").disabled = !has("done");
   $("#all-remove").disabled = items.length === 0;
+  renderSelection();
 
   const active = items.filter((x) => x.status === "downloading");
   const speed = active.reduce((s, x) => s + x.speed, 0);
@@ -240,20 +260,137 @@ addEventListener("drop", async (e) => {
 });
 
 // --- remove ---
-function askRemove(id) {
-  const it = lastList.find((x) => x.id === id);
-  if (!it) return;
+function askRemove(ids) {
+  const items = lastList.filter((x) => ids.includes(x.id));
+  if (!items.length) return;
+  const many = items.length > 1;
   const d = $("#confirm-remove");
-  $("#r-name").textContent = it.path || it.name || it.url;
-  d.querySelector('[value=delete]').hidden = !it.path;
+  $("#r-title").textContent = many ? `Remove ${items.length} downloads?` : "Remove download?";
+  const names = items.slice(0, 5).map((x) => (many ? x.name || x.url : x.path || x.name || x.url));
+  if (items.length > 5) names.push(`and ${items.length - 5} more`);
+  $("#r-name").textContent = names.join("\n");
+  $("#r-delete").textContent = many ? "Remove and delete files" : "Remove and delete file";
+  $("#r-delete").hidden = !items.some((x) => x.path);
   d.returnValue = "";
   d.onclose = () => {
     if (d.returnValue === "keep" || d.returnValue === "delete") {
-      act(() => api("/api/remove", { id, deleteFiles: d.returnValue === "delete" }));
+      each(items, "/api/remove", { deleteFiles: d.returnValue === "delete" });
     }
   };
   d.showModal();
 }
+
+// --- safety popups ---
+// sure asks a yes/no question; closing it any other way is a no.
+function sure(title, text, yes) {
+  const d = $("#sure");
+  $("#sure-title").textContent = title;
+  $("#sure-text").textContent = text;
+  $("#sure-yes").textContent = yes;
+  d.returnValue = "";
+  d.showModal();
+  return new Promise((done) => { d.onclose = () => done(d.returnValue === "yes"); });
+}
+
+function openBlocked(id) {
+  const it = lastList.find((x) => x.id === id);
+  if (!it) return;
+  const d = $("#blocked");
+  $("#bl-name").textContent = it.path || it.name;
+  $("#bl-why").textContent = it.error;
+  d.returnValue = "";
+  d.onclose = async () => {
+    switch (d.returnValue) {
+      case "delete": return act(() => api("/api/remove", { id, deleteFiles: true }));
+      case "again": return act(() => api("/api/redownload", { id }));
+      case "keep":
+        if (await sure("Are you really sure?", it.name + "\n\n" + it.error + "\n\nIf it is a virus, opening it can steal your passwords or lock your files.", "Yes, keep it")) {
+          act(() => api("/api/keep", { id }));
+        }
+    }
+  };
+  d.showModal();
+}
+
+// --- dark / light ---
+function labelTheme() {
+  const b = $("#theme");
+  b.title = document.documentElement.dataset.theme === "dark" ? "Switch to light mode" : "Switch to dark mode";
+  b.querySelector(".sr").textContent = b.title;
+}
+$("#theme").onclick = () => {
+  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  try { localStorage.setItem("csl.theme", next); } catch { /* lasts until the app closes */ }
+  document.documentElement.dataset.theme = next;
+  labelTheme();
+};
+systemDark.addEventListener("change", labelTheme);
+labelTheme();
+
+// --- selecting several downloads ---
+const selected = new Set(); // ids
+let lastPicked = null; // where a Shift+click range starts
+
+function pick(id, on, range) {
+  const ids = lastList.map((x) => x.id);
+  const from = range ? ids.indexOf(lastPicked) : -1;
+  const to = ids.indexOf(id);
+  const span = from < 0 ? [id] : ids.slice(Math.min(from, to), Math.max(from, to) + 1);
+  for (const x of span) on ? selected.add(x) : selected.delete(x);
+  lastPicked = id;
+  renderSelection();
+}
+
+function selectAll(on) {
+  selected.clear();
+  if (on) for (const x of lastList) selected.add(x.id);
+  renderSelection();
+}
+
+function renderSelection() {
+  for (const [id, li] of rows) {
+    li.classList.toggle("selected", selected.has(id));
+    li.querySelector(".pick").checked = selected.has(id);
+  }
+  const n = selected.size;
+  $("#sel-all").checked = n > 0 && n === lastList.length;
+  $("#sel-all").indeterminate = n > 0 && n < lastList.length;
+  $("#sel-all").disabled = lastList.length === 0;
+  $("#bulk-sel").hidden = n === 0;
+  $("#bulk-all").hidden = n > 0;
+  $("#sel-count").textContent = n ? n + " selected" : "";
+  $("#sel-resume").disabled = !resumable().length;
+  $("#sel-pause").disabled = !pickedWith("downloading", "queued", "seeding").length;
+}
+
+// A download a safety check stopped only continues through its own warning.
+const canResume = (x) => (x.status === "paused" || x.status === "error") && !x.blocked;
+const resumable = () => lastList.filter((x) => selected.has(x.id) && canResume(x));
+const pickedWith = (...st) => lastList.filter((x) => selected.has(x.id) && st.includes(x.status));
+
+// each runs one action on several downloads; one that fails doesn't stop the rest.
+async function each(items, path, body) {
+  // Waiting ones first: stopping a running one would start the next in line for a moment.
+  const waiting = (x) => (x.status === "queued" ? 0 : 1);
+  const errors = [];
+  for (const it of [...items].sort((a, b) => waiting(a) - waiting(b))) {
+    try { await api(path, { id: it.id, ...body }); } catch (e) { errors.push(`${it.name || it.url}: ${e.message}`); }
+  }
+  await refresh();
+  if (errors.length) notice(errors.length > 1 ? `${errors.length} of ${items.length} failed. ${errors[0]}` : errors[0]);
+}
+
+$("#sel-all").onclick = (e) => selectAll(e.target.checked);
+$("#sel-clear").onclick = () => selectAll(false);
+$("#sel-resume").onclick = () => each(resumable(), "/api/resume");
+$("#sel-pause").onclick = () => each(pickedWith("downloading", "queued", "seeding"), "/api/pause");
+$("#sel-remove").onclick = () => askRemove([...selected]);
+addEventListener("keydown", (e) => {
+  // Leave the keys alone while typing or in a dialog.
+  if (document.querySelector("dialog[open]") || e.target.closest?.("input:not([type=checkbox]), select, textarea")) return;
+  if (e.key === "Escape" && selected.size) selectAll(false);
+  if (e.key.toLowerCase() === "a" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); selectAll(true); }
+});
 
 // --- copied link and update banners ---
 $("#clip-yes").onclick = async () => {
@@ -413,6 +550,8 @@ function maybeOpenAddbox(items) {
 }
 function fillAddbox(it) {
   if (!addboxEdited.name) $("#ab-name").value = it.name;
+  $("#ab-warn").textContent = (it.warnings || []).join("\n");
+  $("#ab-warn").hidden = !it.warnings?.length;
   $("#ab-size").textContent = it.size > 0 ? size(it.size) : it.kind === "video" ? "known when it starts" : "checking…";
 }
 function openAddbox(it) {
@@ -447,13 +586,20 @@ async function answerAddbox(start) {
     if ($("#ab-noask").checked && settings) {
       settings = await api("/api/settings", { ...settings, skipAddDialog: true });
     }
-    await api("/api/confirm", {
+    const answer = {
       id, start,
       name: $("#ab-name").disabled ? "" : $("#ab-name").value.trim(),
       dir: $("#ab-dir").value.trim(),
       limitKB: Number($("#ab-limit").value) || 0,
       sha256: $("#ab-sha").value.trim(),
-    });
+    };
+    try {
+      await api("/api/confirm", answer);
+    } catch (e) {
+      if (e.status !== 428) throw e; // 428: risky, the app wants a clear yes first
+      if (!(await sure("Do you really want to download this?", e.message, "Yes, download it"))) return;
+      await api("/api/confirm", { ...answer, sure: true });
+    }
     addboxFor = null;
     $("#addbox").close();
     refresh();

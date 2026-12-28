@@ -98,3 +98,12 @@ func TestAddValidation(t *testing.T) {
 		t.Errorf("pause unknown id: got %d, want 404", rec.Code)
 	}
 }
+
+func TestRecover(t *testing.T) {
+	w := httptest.NewRecorder()
+	Recover(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("bug") })).
+		ServeHTTP(w, httptest.NewRequest("GET", "/api/list", nil))
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("status %d", w.Code)
+	}
+}

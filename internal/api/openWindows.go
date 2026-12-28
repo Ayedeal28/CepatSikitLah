@@ -1,3 +1,5 @@
+//go:build windows
+
 package api
 
 import "golang.org/x/sys/windows"

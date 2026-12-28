@@ -8,4 +8,5 @@ import "errors"
 func autostart() bool           { return false }
 func setAutostart(bool) error   { return errors.New("only on Windows") }
 func refreshAutostart()         {}
+func guardFocus()               {}
 func power(action string) error { return errors.New("only on Windows") }

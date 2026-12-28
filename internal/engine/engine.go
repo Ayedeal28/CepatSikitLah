@@ -222,7 +222,8 @@ func nameFrom(resp *http.Response) string {
 // download folder or hit reserved Windows names.
 func SafeName(name string) string {
 	name = strings.Map(func(r rune) rune {
-		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) {
+		// The last two ranges flip text direction, to make "exe.pdf" out of "fdp.exe".
+		if r < 32 || strings.ContainsRune(`<>:"/\|?*`, r) || r >= 0x202A && r <= 0x202E || r >= 0x2066 && r <= 0x2069 {
 			return '_'
 		}
 		return r
