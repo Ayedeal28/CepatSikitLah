@@ -6,6 +6,7 @@ require (
 	fyne.io/systray v1.12.2
 	github.com/anacrolix/log v0.17.1-0.20251118025802-918f1157b7bb
 	github.com/anacrolix/torrent v1.63.0
+	github.com/go-ole/go-ole v1.3.0
 	github.com/wailsapp/wails/v2 v2.17.1
 	golang.org/x/sys v0.48.0
 	golang.org/x/time v0.15.0
@@ -45,7 +46,6 @@ require (
 	github.com/go-llsqlite/crawshaw v0.5.6-0.20250312230104-194977a03421 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/go-ole/go-ole v1.3.0 // indirect
 	github.com/godbus/dbus/v5 v5.1.0 // indirect
 	github.com/google/btree v1.1.2 // indirect
 	github.com/google/go-cmp v0.7.0 // indirect
