@@ -27,18 +27,11 @@ jobs:
           go build -tags desktop,production -ldflags "-H windowsgui -s -w -X main.version=$v" -o CepatSikitLah.exe .
           go build -ldflags "-s -w" -o csl.exe ./cmd/csl
           # Chrome/Edge: service worker manifest. Firefox: its own manifest (background scripts).
-          Compress-Archive -Path extension/* -DestinationPath CepatSikitLah-extension-chrome.zip -Force
+          Get-ChildItem extension -Exclude manifest.firefox.json | Compress-Archive -DestinationPath CepatSikitLah-extension-chrome.zip
           New-Item -ItemType Directory ff | Out-Null
           Copy-Item -Recurse extension/* ff/
           Move-Item -Force ff/manifest.firefox.json ff/manifest.json
           Compress-Archive -Path ff/* -DestinationPath CepatSikitLah-extension-firefox.zip
-      - name: Drop the Firefox manifest from the Chrome zip
-        shell: pwsh
-        run: |
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $z = [System.IO.Compression.ZipFile]::Open("CepatSikitLah-extension-chrome.zip", "Update")
-          $z.Entries | Where-Object Name -eq "manifest.firefox.json" | ForEach-Object { $_.Delete() }
-          $z.Dispose()
       - uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
